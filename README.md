@@ -9,10 +9,13 @@ A Claude Code plugin that keeps your local domain-awareness skill up to date.
 /plugin install ambyt@ambyt-ai
 ```
 
-Then sign in. The plugin brings its own connector, so there is nothing to add by hand:
+When the Claude desktop app warns that the plugin "may include components that run code", choose **Continue**: the skill runs small local scripts to sync.
 
-- **Claude Code:** run `/mcp`, pick the `ambyt` server and choose **Authenticate**. A browser opens; sign in with the email your invitation went to.
-- **Claude Desktop, claude.ai and Cowork:** open the plugin's **Connectors** tab. If the connector says *Not added*, choose **Add**, then **Connect**, and sign in the same way. On a Team or Enterprise plan, an Owner adds the connector for the organization first; each member then connects with their own account.
+Then sign in. The plugin brings its own connector, so there is nothing to add by hand. Each route below opens the same sign-in page in your browser: use the email your invitation went to, and choose **Sign up** the first time (later, **Sign in**).
+
+- **Claude Code (terminal):** run `/mcp`, pick the `ambyt` server and choose **Authenticate**.
+- **Claude desktop app, Code tab:** in a Code session, type `/mcp` and choose **Connect** next to ambyt.
+- **claude.ai, and Claude Desktop or Cowork chat:** open the plugin's **Connectors** tab. If the connector says *Not added*, choose **Add**, then **Connect**. On a Team or Enterprise plan, an Owner adds the connector for the organization first; each member then connects with their own account.
 
 If you already added this connector in Claude Code by hand at the same address, that entry keeps working and you can skip the sign-in.
 
