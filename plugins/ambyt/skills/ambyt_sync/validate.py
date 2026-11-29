@@ -53,8 +53,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ack import effective_statuses, load_ack_store
-from inspect import _load_archive as _load_archive_records, _parse_deadline_date, _recent_archive_months, entities_to_watch
-from params import MANDATORY_URGENT_DAYS, URGENT_CAP
+from inspect import _load_archive as _load_archive_records, _parse_deadline_date, _recent_archive_months, entities_to_watch, urgent_aged_out
+from params import MANDATORY_URGENT_DAYS, URGENT_CAP, URGENT_MAX_AGE_DAYS
 
 # Per-surface allowlists for the v3 optional annotation fields. `acknowledged`
 # is the only ack value that ever reaches a written surface: `open` carries no
@@ -343,6 +343,12 @@ def _validate_channel(
                 )
             if not mandatory:
                 ordinary += 1
+                if s.get("handling") == "urgent" and urgent_aged_out(s, anchor or datetime.now(timezone.utc)):
+                    v.append(
+                        f"[{cid}] urgent_signals includes {sid!r}, an undated urgent "
+                        f"created more than {URGENT_MAX_AGE_DAYS} days ago; it has aged "
+                        "out of the urgent list"
+                    )
             sort_keys.append((_as_float(s.get("importance")), s.get("updated_seq", 0)))
     if ordinary > URGENT_CAP:
         v.append(f"[{cid}] urgent_signals has {ordinary} ordinary entries; cap is {URGENT_CAP}")

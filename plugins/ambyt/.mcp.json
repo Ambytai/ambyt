@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ambyt": {
+      "type": "http",
+      "url": "https://api.ambyt.ai/mcp"
+    }
+  }
+}

@@ -40,6 +40,10 @@ Output:
         synced 12 new, 3 re-updated, 1 superseded, archived 4, cursor=seq:64, last_new_signal_at=2026-04-17T19:22:05Z
     or, when the per-channel floor changed the retained set:
         synced 12 new, 3 re-updated, 1 superseded, archived 4, floor protected 3, cursor=seq:64, last_new_signal_at=2026-04-17T19:22:05Z
+    or, when some re-updated signals had already left the window:
+        synced 12 new, 3 re-updated, 1 superseded, returned 2, cursor=seq:64, last_new_signal_at=2026-04-17T19:22:05Z
+    `returned` is a subset of `re-updated`: signals the server re-delivered
+    after the trim had moved them to the archive. They are not new.
     stderr: errors (auth, unreachable, corrupt state). Exits non-zero.
 """
 
@@ -70,6 +74,10 @@ FLOOR = CHANNEL_FLOOR
 PAGE_LIMIT = 100
 MAX_PAGES = 50
 TIMEOUT_SECONDS = 30
+# A signal created this long before the previous sync, and not in local state,
+# was already delivered once. The margin absorbs an ingest run that was
+# still writing while that sync ran. The archive check below is the main test.
+RETURN_MARGIN = timedelta(days=1)
 
 
 def _iso_now() -> str:
@@ -180,6 +188,46 @@ def _archive_evicted(evicted: list[dict], archived_at: str) -> None:
                 f.write(json.dumps(entry) + "\n")
     except OSError as e:
         _die(f"could not archive evicted signals ({archive_path}): {e}")
+
+
+def _archived_ids() -> set[str]:
+    """Return every signal id the archive holds, across all monthly files."""
+    ids: set[str] = set()
+    if not ARCHIVE_DIR.is_dir():
+        return ids
+    for path in sorted(ARCHIVE_DIR.glob("*.jsonl")):
+        try:
+            lines = path.read_text().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                sid = json.loads(line).get("id")
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            if isinstance(sid, str):
+                ids.add(sid)
+    return ids
+
+
+def _is_returning(signal: dict, archived: set[str], prior_last_sync: str | None) -> bool:
+    """Whether a signal missing from local state was delivered before.
+
+    The trim archives a signal before it leaves the window, so a re-delivered
+    signal that left the window is in the archive. As a fallback for a lost
+    archive, a signal created well before the previous sync was delivered then.
+    """
+    if signal.get("id") in archived:
+        return True
+    created = _created_at(signal)
+    if created is None or not prior_last_sync:
+        return False
+    try:
+        last = datetime.fromisoformat(prior_last_sync.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    last = last if last.tzinfo else last.replace(tzinfo=timezone.utc)
+    return created < last - RETURN_MARGIN
 
 
 def _created_at(signal: dict) -> datetime | None:
@@ -317,9 +365,12 @@ def main() -> None:
     }
     cursor = state.get("cursor")
     prior_last_new = state.get("last_new_signal_at")
+    prior_last_sync = state.get("last_sync")
+    archived: set[str] | None = None  # read lazily, only if a signal is missing from state
 
     new_count = 0
     reupdated_count = 0
+    returned_count = 0
     superseded_count = 0
     delivered_ids: set[str] = set()
     next_cursor = cursor
@@ -334,7 +385,13 @@ def main() -> None:
             existing = signals_by_id.get(sid)
             if existing is None:
                 signals_by_id[sid] = s
-                new_count += 1
+                if archived is None:
+                    archived = _archived_ids()
+                if _is_returning(s, archived, prior_last_sync):
+                    reupdated_count += 1
+                    returned_count += 1
+                else:
+                    new_count += 1
             elif s.get("updated_seq", 0) > existing.get("updated_seq", 0):
                 signals_by_id[sid] = s
                 reupdated_count += 1
@@ -388,10 +445,11 @@ def main() -> None:
     STATE_PATH.write_text(json.dumps(new_state, indent=2))
     archived_segment = f", archived {len(evicted)}" if evicted else ""
     floor_segment = f", floor protected {floor_protected}" if floor_protected else ""
+    returned_segment = f", returned {returned_count}" if returned_count else ""
     last_new = now if new_count else (prior_last_new or "never")
     print(
         f"{prefix}synced {new_count} new, {reupdated_count} re-updated, "
-        f"{superseded_count} superseded{archived_segment}{floor_segment}, "
+        f"{superseded_count} superseded{returned_segment}{archived_segment}{floor_segment}, "
         f"cursor={next_cursor}, last_new_signal_at={last_new}"
     )
 
