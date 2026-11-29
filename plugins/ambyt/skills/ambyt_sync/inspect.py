@@ -157,7 +157,7 @@ import sys
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from params import DEADLINE_TAIL_DAYS, RADAR_HORIZON_DAYS, URGENT_CAP
+from params import DEADLINE_TAIL_DAYS, RADAR_HORIZON_DAYS, URGENT_CAP, URGENT_MAX_AGE_DAYS
 
 # Resolve the state directory the same way sync.py does (AMBYT_STATE_DIR, else
 # ~/.ambyt) so reads find what sync.py wrote regardless of cwd. `--state-dir`
@@ -239,6 +239,42 @@ def _channel_order(signals: list[dict]) -> list[str]:
 
 def _newest_first(items: list[dict]) -> list[dict]:
     return sorted(items, key=lambda s: s.get("updated_seq", 0), reverse=True)
+
+
+_CROCKFORD32 = {char: index for index, char in enumerate("0123456789ABCDEFGHJKMNPQRSTVWXYZ")}
+
+
+def ulid_created_at(signal_id: object) -> datetime | None:
+    """Return a signal ULID's UTC creation time without a third-party package."""
+    if not isinstance(signal_id, str):
+        return None
+    raw = signal_id.removeprefix("sig_").upper()
+    if len(raw) != 26:
+        return None
+    try:
+        millis = 0
+        for char in raw[:10]:
+            millis = (millis << 5) | _CROCKFORD32[char]
+        return datetime.fromtimestamp(millis / 1000, tz=timezone.utc)
+    except (KeyError, OSError, OverflowError, ValueError):
+        return None
+
+
+def urgent_aged_out(signal: dict, now: datetime) -> bool:
+    """Whether an ordinary urgent has outlived the urgent list.
+
+    An urgent signal with no `deadline_at` leaves the list once it was created
+    more than URGENT_MAX_AGE_DAYS ago. Before this rule nothing made it decay:
+    it stayed until the window trimmed it, which took weeks on a slow channel.
+    A signal with a deadline is governed by the radar instead, so it never ages
+    out here. An unknown creation time never ages a signal out.
+    """
+    if _parse_deadline_date(signal.get("deadline_at")) is not None:
+        return False
+    created = ulid_created_at(signal.get("id"))
+    if created is None:
+        return False
+    return (now.astimezone(timezone.utc) - created).days > URGENT_MAX_AGE_DAYS
 
 
 def _is_active(s: dict) -> bool:
@@ -850,12 +886,14 @@ def _print_urgent_top(signals: list[dict], n: int) -> None:
         if i:
             print()
         print(f"## {cid}")
+        now = datetime.now(timezone.utc)
         all_urgent = [
             signal
             for signal in signals
             if signal.get("channel", "?") == cid
             and signal.get("handling") == "urgent"
             and _is_active(signal)
+            and not urgent_aged_out(signal, now)
         ]
         urgent = urgent_top(signals, n).get(cid, [])
         for s in urgent[:n]:
@@ -865,8 +903,14 @@ def _print_urgent_top(signals: list[dict], n: int) -> None:
             print(f"# dropped {dropped} beyond top {n}")
 
 
-def urgent_top(signals: list[dict], cap: int = URGENT_CAP) -> dict[str, list[dict]]:
-    """Return active urgent signals per channel using --urgent-top's ordering."""
+def urgent_top(
+    signals: list[dict], cap: int = URGENT_CAP, now: datetime | None = None
+) -> dict[str, list[dict]]:
+    """Return active urgent signals per channel using --urgent-top's ordering.
+
+    Undated urgents older than URGENT_MAX_AGE_DAYS are left out.
+    """
+    now = now or datetime.now(timezone.utc)
     result: dict[str, list[dict]] = {}
     for cid in _channel_order(signals):
         urgent = [
@@ -875,6 +919,7 @@ def urgent_top(signals: list[dict], cap: int = URGENT_CAP) -> dict[str, list[dic
             if signal.get("channel", "?") == cid
             and signal.get("handling") == "urgent"
             and _is_active(signal)
+            and not urgent_aged_out(signal, now)
         ]
         urgent.sort(
             key=lambda signal: (

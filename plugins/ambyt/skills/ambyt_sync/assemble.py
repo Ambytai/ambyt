@@ -37,6 +37,8 @@ from inspect import (
     _load_archive,
     _recent_archive_months,
     entities_to_watch,
+    ulid_created_at,
+    urgent_aged_out,
     urgent_top,
 )
 from params import (
@@ -46,6 +48,8 @@ from params import (
     CLUSTER_ENTITY_OVERLAP_MIN,
     MANDATORY_URGENT_DAYS,
     NOTABLE_CAP,
+    NOTABLE_HISTORY_DAYS,
+    NOTABLE_MAX_AGE_DAYS,
     RESEMBLES_MIN_OVERLAP,
     RADAR_HORIZON_DAYS,
     RENAME_TURNOVER,
@@ -54,25 +58,6 @@ from params import (
     THEME_RETIRE_DAYS,
     TREND_EMERGING_DAYS,
 )
-
-_CROCKFORD32 = {char: index for index, char in enumerate("0123456789ABCDEFGHJKMNPQRSTVWXYZ")}
-
-
-def ulid_created_at(signal_id: object) -> datetime | None:
-    """Return a signal ULID's UTC creation time without a third-party package."""
-    if not isinstance(signal_id, str):
-        return None
-    raw = signal_id.removeprefix("sig_").upper()
-    if len(raw) != 26:
-        return None
-    try:
-        millis = 0
-        for char in raw[:10]:
-            millis = (millis << 5) | _CROCKFORD32[char]
-        return datetime.fromtimestamp(millis / 1000, tz=timezone.utc)
-    except (KeyError, OSError, OverflowError, ValueError):
-        return None
-
 
 def _iso(value: datetime | None) -> str | None:
     if value is None:
@@ -438,14 +423,38 @@ def compute_lifecycle(
     return {"channels": lifecycle, "retirements": retirements}
 
 
-def select_notables(unthemed_signals: list[dict], urgent_ids: set[str], cap: int = NOTABLE_CAP) -> list[dict]:
-    """Select brief-only, non-urgent unthemed records in deterministic order."""
-    candidates = [
-        signal for signal in unthemed_signals
-        if signal.get("id") not in urgent_ids
-        and signal.get("handling") == "brief"
-        and signal.get("status", "active") == "active"
-    ]
+def select_notables(
+    unthemed_signals: list[dict],
+    urgent_ids: set[str],
+    cap: int = NOTABLE_CAP,
+    now: datetime | None = None,
+    shown: dict[str, int] | None = None,
+) -> list[dict]:
+    """Select brief-only, non-urgent unthemed records in deterministic order.
+
+    A notable is a pointer to something recent and not yet pointed at.
+    Two filters run before the importance sort:
+    - age: a record created more than NOTABLE_MAX_AGE_DAYS before `now` is out
+      (an unknown creation time keeps the record);
+    - repeat: a record in `shown` (an earlier landscape already listed it) is
+      out unless the server updated it since, i.e. its updated_seq is higher
+      than the one recorded when it was shown.
+    """
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    shown = shown or {}
+    candidates = []
+    for signal in unthemed_signals:
+        if signal.get("id") in urgent_ids or signal.get("handling") != "brief":
+            continue
+        if signal.get("status", "active") != "active":
+            continue
+        created = ulid_created_at(signal.get("id"))
+        if created is not None and (now - created).days > NOTABLE_MAX_AGE_DAYS:
+            continue
+        shown_seq = shown.get(signal.get("id"))
+        if shown_seq is not None and int(signal.get("updated_seq") or 0) <= shown_seq:
+            continue
+        candidates.append(signal)
     return sorted(
         candidates,
         key=lambda signal: (float(signal.get("importance") or 0), signal.get("updated_seq", 0)),
@@ -487,9 +496,9 @@ def delta_precompute(
     return {"since": prior_since(prior_landscape), "channels": output}
 
 
-def urgent_candidates(state_signals: list[dict]) -> dict[str, list[dict]]:
+def urgent_candidates(state_signals: list[dict], now: datetime | None = None) -> dict[str, list[dict]]:
     """Reuse inspect.py's active urgent selection for assemble's working set."""
-    return urgent_top(state_signals)
+    return urgent_top(state_signals, now=now)
 
 
 def deadline_hits(state_signals: list[dict], archive_signals: list[dict], now: datetime) -> list[dict]:
@@ -545,6 +554,66 @@ LANDSCAPE_PATH = STATE_DIR / "ambyt_landscape.json"
 # (that collapses the delta baseline onto itself).
 PRIOR_BACKUP_PATH = STATE_DIR / "ambyt_landscape.prior.json"
 ARCHIVE_DIR = STATE_DIR / "ambyt_archive"
+# Which notables earlier landscapes already listed, and at which updated_seq.
+# Written only by the landscape write step.
+NOTABLE_HISTORY_PATH = STATE_DIR / "ambyt_notables.json"
+
+
+def load_notable_history(path: Path | None = None) -> dict:
+    """Read the notable history, tolerating a missing or unreadable file."""
+    path = path or NOTABLE_HISTORY_PATH
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {"version": 1, "shown": {}}
+    if not isinstance(value, dict) or not isinstance(value.get("shown"), dict):
+        return {"version": 1, "shown": {}}
+    return value
+
+
+def shown_notables(history: dict, current_seq: int) -> dict[str, int]:
+    """Map each notable an earlier landscape listed to the updated_seq it had.
+
+    Only entries recorded at an earlier seq watermark than the current state's
+    count. A validate-fix re-run, or a time-only run the gate triggered, has
+    the same watermark as the landscape it rewrites, so it keeps its own picks
+    and the notable set stays stable. A run with new arrivals has a higher
+    watermark, so everything shown before is excluded unless it changed.
+    """
+    shown: dict[str, int] = {}
+    for sid, entry in (history.get("shown") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        through, seq = entry.get("through_seq"), entry.get("seq")
+        if isinstance(through, int) and isinstance(seq, int) and through < current_seq:
+            shown[sid] = seq
+    return shown
+
+
+def record_notables(history: dict, landscape: dict, state_signals: list[dict], now: datetime) -> dict:
+    """Return the history updated with the notables a written landscape lists.
+
+    A record keeps its first entry while its updated_seq is unchanged, so a
+    re-run cannot push its through_seq forward. Entries older than
+    NOTABLE_HISTORY_DAYS are pruned.
+    """
+    by_id = {signal.get("id"): signal for signal in state_signals if signal.get("id")}
+    through = landscape.get("updated_through_seq")
+    shown = dict(history.get("shown") or {})
+    for section in (landscape.get("channels") or {}).values():
+        for notable in section.get("notable_signals") or []:
+            sid = notable.get("id")
+            seq = int((by_id.get(sid) or {}).get("updated_seq") or 0)
+            entry = shown.get(sid)
+            if isinstance(entry, dict) and entry.get("seq") == seq:
+                continue
+            shown[sid] = {"seq": seq, "through_seq": through, "shown_at": _iso(now)}
+    cutoff = now.astimezone(timezone.utc) - timedelta(days=NOTABLE_HISTORY_DAYS)
+    kept = {
+        sid: entry for sid, entry in shown.items()
+        if isinstance(entry, dict) and (_parse_time(entry.get("shown_at")) or now) >= cutoff
+    }
+    return {"version": 1, "shown": kept}
 
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
@@ -647,8 +716,16 @@ def build_pre(state: dict, prior: dict | None, now: datetime) -> dict:
         for channel, themes in prior_themes.items()
     }
     clusters = cluster_candidates(window_unthemed, archive_unthemed, existing)
-    tagged = tag_new_vs_updated(active, _referenced_ids_all(prior), prior_since(prior))
-    urgents = urgent_candidates(active)
+    # Only this run's arrivals are new or updated. Tagging the whole
+    # window listed every carried signal as "updated" and made the counts
+    # disagree with sync's.
+    since_seq = (prior or {}).get("updated_through_seq")
+    arrivals = [
+        signal for signal in active
+        if not isinstance(since_seq, int) or int(signal.get("updated_seq") or 0) > since_seq
+    ]
+    tagged = tag_new_vs_updated(arrivals, _referenced_ids_all(prior), prior_since(prior))
+    urgents = urgent_candidates(active, now)
     # The expired passed-tail is a once-only notice: after the write step has
     # logged the expiry, repeating it for the rest of DEADLINE_TAIL_DAYS would
     # make expiry itself re-nag for a week.
@@ -843,7 +920,10 @@ def build_finish(
     ack_statuses = effective_statuses(load_ack_store(), all_state, now, radar_archive)
     suppressed = {sid for sid, status in ack_statuses.items() if status in ("handled", "expired")}
     surfaced = [signal for signal in active if signal.get("id") not in suppressed]
-    ordinary_urgent = urgent_candidates(surfaced)
+    ordinary_urgent = urgent_candidates(surfaced, now)
+    already_shown = shown_notables(
+        load_notable_history(), max((signal.get("updated_seq", 0) for signal in all_state), default=0)
+    )
 
     mandatory_by_channel: dict[str, list[dict]] = {}
     for record in mandatory_deadline_records(radar, ack_statuses):
@@ -941,7 +1021,10 @@ def build_finish(
         urgent_ids = {item["id"] for item in urgent}
         assigned = {sid for theme in finalized_themes for sid in theme["signal_ids"]}
         notables = []
-        for signal in select_notables([signal for signal in surfaced if signal.get("channel") == channel and signal.get("id") not in assigned], urgent_ids):
+        for signal in select_notables(
+            [signal for signal in surfaced if signal.get("channel") == channel and signal.get("id") not in assigned],
+            urgent_ids, now=now, shown=already_shown,
+        ):
             entry = {"id": signal["id"], "title": signal.get("title")}
             if ack_statuses.get(signal["id"]) == "acknowledged":
                 entry["ack"] = "acknowledged"
@@ -1013,9 +1096,10 @@ def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
     on an arriving signal silently stalls with it. An acknowledged deadline
     synthesized at four days out would never re-enter the urgent list when it
     reached three; a passed deadline would never expire; a once-only tail would
-    never be shown or retired. This is the cheap mechanical check for exactly
-    those four cases. It reads state, the landscape, the ack store and the
-    radar's archive coverage, and writes nothing.
+    never be shown or retired; an undated urgent past URGENT_MAX_AGE_DAYS would
+    never leave the list. This is the cheap mechanical check for
+    exactly those five cases. It reads state, the landscape, the ack store and
+    the radar's archive coverage, and writes nothing.
     """
     state_signals = list(state.get("signals") or [])
     store = load_ack_store()
@@ -1041,6 +1125,19 @@ def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
         if statuses.get(sid) == "acknowledged":
             final_nag_due.append(sid)
 
+    # An undated ordinary urgent ages out by the clock alone, so the
+    # gate has to catch it on a quiet poll too.
+    state_by_id = {signal.get("id"): signal for signal in state_signals if signal.get("id")}
+    aged_out = sorted({
+        str(item.get("id"))
+        for section in channels.values()
+        if isinstance(section, dict)
+        for item in section.get("urgent_signals") or []
+        if item.get("via") != "deadline"
+        and item.get("id") in state_by_id
+        and urgent_aged_out(state_by_id[item.get("id")], now)
+    })
+
     shown = expired_tail_already_shown(store, statuses, STATE_DIR)
     unshown_tail = sorted({
         str(record["signal"].get("id")) for record in radar
@@ -1063,9 +1160,11 @@ def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
         # is now imminent".
         "final_nag_due": sorted(set(final_nag_due)),
         "unshown_expired_tail": unshown_tail,
+        "aged_out_urgents": aged_out,
     }
     result["stale"] = bool(
         pending or result["newly_mandatory_urgents"] or result["final_nag_due"] or unshown_tail
+        or aged_out
     )
     return result
 
@@ -1127,7 +1226,12 @@ def main() -> None:
             _atomic_write_json(PRIOR_BACKUP_PATH, existing)
         # Same crash-safety contract as the ack store (F3): a partial landscape
         # write would hard-fail every later _load_json of the prior.
-        _atomic_write_json(LANDSCAPE_PATH, _apply_prose(skeleton, slots, prose))
+        written = _apply_prose(skeleton, slots, prose)
+        _atomic_write_json(LANDSCAPE_PATH, written)
+        _atomic_write_json(
+            NOTABLE_HISTORY_PATH,
+            record_notables(load_notable_history(), written, list(state.get("signals") or []), now),
+        )
         # `--pre` is intentionally pure. The finish/prose path is the one
         # mechanical write step, so it is also where automatic lifecycle facts
         # become durable. The helper is idempotent across validate-fix reruns.

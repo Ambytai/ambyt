@@ -11,6 +11,8 @@ CHANNEL_FLOOR = int(os.environ.get("AMBYT_CHANNEL_FLOOR", "10"))
 FLOOR_LIVENESS_DAYS = 21
 # Ordinary urgent entries per channel; deadline-radar mandatory additions are separate.
 URGENT_CAP = 5
+# An ordinary urgent with no deadline leaves the urgent list after this many days.
+URGENT_MAX_AGE_DAYS = 14
 # Default forward horizon for the deadline radar.
 RADAR_HORIZON_DAYS = 21
 # Deadline hits within this forward band become mandatory urgents in the finish pass.
@@ -33,6 +35,10 @@ THEME_FADING_DAYS = 7
 THEME_RETIRE_DAYS = 14
 # Maximum brief-only, non-urgent notables per channel.
 NOTABLE_CAP = 3
+# A notable must have been created within this many days.
+NOTABLE_MAX_AGE_DAYS = 7
+# Notable-history entries older than this are pruned.
+NOTABLE_HISTORY_DAYS = 30
 # Strictly greater membership turnover makes a theme eligible for a rename.
 RENAME_TURNOVER = 0.5
 # Signals cluster only when they share at least this many family-or-tag keys.
