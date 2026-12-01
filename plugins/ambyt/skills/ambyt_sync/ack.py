@@ -16,7 +16,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from inspect import _load_archive, _parse_deadline_date
+from inspect import _load_archive, _parse_deadline_instant, deadline_remaining
 from params import ACK_EXPIRED_PRUNE_DAYS
 
 
@@ -90,16 +90,18 @@ def resolve_effective_status(record: dict, signal: dict | None, now: datetime | 
 
 
 def deadline_has_passed(signal: dict, now: datetime | None = None) -> bool:
-    """Return whether an active signal's deadline is behind the current UTC date.
+    """Return whether an active signal's deadline instant is behind `now`.
 
-    The one shared UTC-date helper (I19): an offset-carrying deadline is
-    converted to UTC before its date is compared against today's UTC date.
+    Uses the radar's own rule (`deadline_remaining` below zero), so expiry,
+    the final reminder window and the passed-deadline tail all agree on the
+    moment a deadline passes. The deadline's offset is respected; a date-only
+    deadline (or one at exactly midnight UTC) passes at the end of that day at
+    UTC-12 (see `inspect._parse_deadline`).
     """
     if _is_retired(signal):
         return False
-    deadline = _parse_deadline_date(signal.get("deadline_at"))
-    now_date = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).date()
-    return deadline is not None and deadline < now_date
+    instant = _parse_deadline_instant(signal.get("deadline_at"))
+    return instant is not None and deadline_remaining(instant, now or datetime.now(timezone.utc)) < timedelta(0)
 
 
 def load_ack_store(state_dir: Path = STATE_DIR) -> dict:

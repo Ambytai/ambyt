@@ -86,22 +86,26 @@ skill's rules require, so the agent doesn't do it by hand):
                             --until <YYYY-MM-DD>   Keep archived_at[:10] <= this.
                           --entity/--signal-type/--since/--until are ignored
                           outside --archive mode.
-    --deadlines           The deadline radar (S8). Read mode over BOTH state and
+    --deadlines           The deadline radar. Read mode over BOTH state and
                           the archive — the first inspect mode to read both —
                           keyed on the explicit `deadline_at` field (never
                           `event_time`). Lists every **active** signal whose
-                          `deadline_at` parses to a date in `[now − 7d,
-                          now + horizon]`, deduplicated by id across the two
-                          sources (state wins), sorted by deadline date
-                          ascending. Each line is
+                          `deadline_at` instant is at most 7 days past and
+                          at most horizon days ahead, deduplicated by id
+                          across the two sources (state wins), sorted by
+                          deadline ascending. A deadline is passed the moment
+                          its own instant (offset respected) is behind now; a
+                          date-only deadline (or one at exactly midnight UTC)
+                          passes at the end of that day at UTC-12. Each line is
                           `<when> | <origin> | <standard index line>`, where
-                          `<when>` is `due in <n>d` / `due today` /
-                          `PASSED <n>d ago` and `<origin>` is `in-window`
+                          `<when>` is `due in <n>d` / `due in <1d` /
+                          `PASSED <1d ago` / `PASSED <n>d ago` (whole days,
+                          rounded down) and `<origin>` is `in-window`
                           (state) or `archived`. Superseded/moved/cancelled
                           deadlines never appear (status must be active in both
                           sources); a null `deadline_at` never qualifies. The
                           archive scan is bounded to the current + prior month's
-                          files. Ack-aware (S13): a signal the user marked
+                          files. Ack-aware: a signal the user marked
                           `handled` is hidden, and an `expired` signal's
                           passed-deadline tail is printed on the first run after
                           it expired and suppressed on every later run — without
@@ -154,7 +158,7 @@ import json
 import os
 import re
 import sys
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 from params import DEADLINE_TAIL_DAYS, RADAR_HORIZON_DAYS, URGENT_CAP, URGENT_MAX_AGE_DAYS
@@ -280,10 +284,10 @@ def urgent_aged_out(signal: dict, now: datetime) -> bool:
 def _is_active(s: dict) -> bool:
     """A signal belongs in the triage index / landscape unless it's been retired.
 
-    A8b: the server retires a signal (`status="superseded"`) when a later event
+    The server retires a signal (`status="superseded"`) when a later event
     supersedes it, but keeps *delivering* it (flagged, updated_seq bumped) so the
     skill can drop it — "deliver-then-drop". Here is where it's dropped. Missing
-    status is treated as active (pre-A8b state, or an old server)."""
+    status is treated as active (state from before retirement existed, or an old server)."""
     return s.get("status", "active") == "active"
 
 
@@ -292,21 +296,21 @@ def _as_float(v: object) -> float:
 
 
 # Corporate/legal suffix tokens trimmed when they appear as the trailing token of an
-# entity name (after lowercasing). Closed, conservative set — see A4.3.
+# entity name (after lowercasing). Closed, conservative set.
 _ENTITY_SUFFIX_TOKENS = frozenset(
     {"inc", "llc", "ltd", "corp", "co", "gmbh", "plc", "ag", "sa"}
 )
 
 
 def normalize_entity_key(name: str) -> str:
-    """Return the normalized GROUPING KEY for an entity-tag string (A4 scaffolding).
+    """Return the normalized GROUPING KEY for an entity-tag string (scaffolding).
 
-    A4 (entity normalization) collapses trivial string variants of the same
+    Entity normalization collapses trivial string variants of the same
     real-world entity for *counting and grouping* in `entities_to_watch`, while the
     string shown to the consumer stays the first-seen verbatim `entity_tags` value.
     This function computes only the key; it never produces a display string.
 
-    Spec (see docs/features/ingest_algo/implementation_plan.md §A4.3 — source of truth):
+    Rules:
       1. strip + collapse internal whitespace
       2. lowercase (casefold)
       3. trim a leading article "the" and a single closed set of trailing
@@ -323,7 +327,7 @@ def normalize_entity_key(name: str) -> str:
       normalize_entity_key("Anthropic") == normalize_entity_key("Anthropic, Inc.")
                                         == normalize_entity_key("  anthropic ")
 
-    NOTE: scaffolding only — not yet wired into --entity-candidates (A4 Phase 2).
+    NOTE: scaffolding only — not yet wired into --entity-candidates.
     """
     key = " ".join(name.split()).casefold()
 
@@ -596,43 +600,115 @@ def _print_archive(signals: list[dict]) -> None:
         print(f"archived:{date} | {_format_signal(s)}")
 
 
-def _parse_deadline_date(value: object) -> date | None:
-    """Parse a `deadline_at` value to its UTC calendar date, or None.
+# A date-only deadline gives no time and no zone. It is read as the end of that
+# day in the westernmost time zone, UTC-12 ("anywhere on Earth"), so it has not
+# passed while that date is still current anywhere. The skill does not know the
+# user's or the issuer's zone; reading it as the end of the day in UTC would
+# mark a deadline passed at 17:00 on its own day for a reader at UTC-7, and
+# expire its ack early. Showing a date-only deadline as due for up to a day
+# longer is the safer error.
+#
+# The server stores `deadline_at` as a datetime, so a date-only deadline
+# usually arrives as midnight UTC ("2026-12-05T00:00:00" or "...T00:00:00Z").
+# A timestamp at exactly 00:00:00 with no offset or a zero offset is therefore
+# read as date-only too; a real deadline at the very start of a UTC day is rare,
+# and midnight with a non-zero offset is kept as the exact instant it states.
+_DATE_ONLY_DEADLINE_ZONE = timezone(timedelta(hours=-12))
+_ONE_DAY = timedelta(days=1)
+_COMPACT_DATE_RE = re.compile(r"^\d{8}$")
+_TRAILING_Z_RE = re.compile(r"[zZ]$")
 
-    Tolerant of the two shapes the extractor emits: a bare `YYYY-MM-DD` or a
-    full ISO-8601 datetime (with a trailing `Z` or an explicit offset). Anything
-    unparseable — including null, empty, or a non-string — returns None, so a
-    signal with no usable deadline simply never reaches the radar. Comparison is
-    on the date component only, since the radar's horizon is measured in days.
 
-    I19: an offset-carrying timestamp is converted to UTC **before** its date is
-    taken, because every caller compares the result against a UTC calendar date.
-    Reading `2026-08-07T23:59:00-07:00` as Aug 7 dropped a still-future deadline
-    out of the mandatory-urgent band up to ~11 hours early. A naive timestamp is
-    assumed to be UTC already. This is the one shared date helper — `ack.py`
-    imports it rather than keeping a second copy of the same arithmetic.
+def _date_only_deadline(day: date) -> tuple[datetime, date] | None:
+    """The end of `day` at UTC-12, as a UTC instant, with `day` for display."""
+    try:
+        end_of_day = datetime.combine(day + _ONE_DAY, time.min, _DATE_ONLY_DEADLINE_ZONE)
+        return end_of_day.astimezone(timezone.utc), day
+    except OverflowError:
+        return None  # past the last representable date: treat as no deadline
+
+
+def _parse_deadline(value: object) -> tuple[datetime, date] | None:
+    """Parse a `deadline_at` value to `(instant, calendar date)`, or None.
+
+    The instant is the exact moment the deadline passes, as an aware UTC
+    datetime: every due / near / passed decision compares it with the current
+    instant, never a calendar date with today's date. The calendar date is the
+    deadline's own date as written (in its own offset), used only for display
+    and the landscape's `date` field.
+
+    Accepted shapes:
+    - a date only (`YYYY-MM-DD` or `YYYYMMDD`), or a timestamp at exactly
+      midnight with no offset or a zero offset: the end of that day at UTC-12,
+      see `_DATE_ONLY_DEADLINE_ZONE`;
+    - any other ISO-8601 timestamp with `Z` or an offset: that exact instant;
+    - any other timestamp without an offset: assumed to be UTC;
+    - a string that starts with `YYYY-MM-DD` but does not parse as a timestamp:
+      date-only, as above.
+    Anything else, including null, empty or a non-string, returns None, so a
+    signal with no usable deadline never reaches the radar.
     """
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip()
+    if _COMPACT_DATE_RE.match(text):
+        text = f"{text[:4]}-{text[4:6]}-{text[6:]}"
     if _DATE_RE.match(text):
         try:
-            return date.fromisoformat(text)
+            return _date_only_deadline(date.fromisoformat(text))
         except ValueError:
             return None
     try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        if parsed.tzinfo is not None:
-            parsed = parsed.astimezone(timezone.utc)
-        return parsed.date()
+        parsed = datetime.fromisoformat(_TRAILING_Z_RE.sub("+00:00", text))
     except ValueError:
         head = text[:10]
-        if _DATE_RE.match(head):
-            try:
-                return date.fromisoformat(head)
-            except ValueError:
-                return None
+        if not _DATE_RE.match(head):
+            return None
+        try:
+            return _date_only_deadline(date.fromisoformat(head))
+        except ValueError:
+            return None
+    if parsed.time() == time.min and parsed.utcoffset() in (None, timedelta(0)):
+        return _date_only_deadline(parsed.date())
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc), parsed.date()
+    except OverflowError:
         return None
+
+
+def _parse_deadline_instant(value: object) -> datetime | None:
+    """The exact UTC instant a `deadline_at` passes, or None (see `_parse_deadline`)."""
+    parsed = _parse_deadline(value)
+    return parsed[0] if parsed else None
+
+
+def _parse_deadline_date(value: object) -> date | None:
+    """A `deadline_at`'s own calendar date, for display only, or None."""
+    parsed = _parse_deadline(value)
+    return parsed[1] if parsed else None
+
+
+def deadline_remaining(instant: datetime, now: datetime) -> timedelta:
+    """Exact time from `now` until `instant`; negative once the deadline passed.
+
+    The one rule for due / near / passed. Every window (the radar's horizon and
+    tail, the mandatory band, the final reminder) compares this duration with
+    its own length, and a deadline has passed exactly when it is below zero.
+    `now` is cut to whole seconds first, because the landscape's `as_of` (which
+    the validator re-checks against) is written in whole seconds.
+    """
+    return instant - now.astimezone(timezone.utc).replace(microsecond=0)
+
+
+def deadline_days_until(instant: datetime, now: datetime) -> int:
+    """Whole days until `instant`, rounded down (negative once it passed).
+
+    For display and for "has it passed" (below zero); window checks compare the
+    exact `deadline_remaining` instead.
+    """
+    return deadline_remaining(instant, now) // _ONE_DAY
 
 
 def _recent_archive_months(now: datetime) -> set[str]:
@@ -675,29 +751,39 @@ def _deadline_radar(
       archive snapshot.
     - **Null / unparseable `deadline_at` never qualifies.**
 
-    Returns annotated records `{signal, origin, days_until, deadline_date}`,
-    sorted by deadline date ascending (ties: newest `updated_seq` first, then
-    id), where `origin` is `"in-window"` or `"archived"`.
+    - **Exact instant**: the window compares `deadline_remaining`, the
+      deadline's own instant (offset respected) against `now`, so a deadline is
+      passed the moment it passes, not when the UTC date rolls over. The tail
+      is at most `DEADLINE_TAIL_DAYS` past; the horizon at most `horizon` days
+      ahead, both exact.
+
+    Returns annotated records `{signal, origin, days_until, remaining,
+    deadline_date, deadline_instant}` (`days_until` is `remaining` in whole
+    days, rounded down, negative once passed), sorted by
+    deadline instant ascending (ties: newest `updated_seq` first, then id),
+    where `origin` is `"in-window"` or `"archived"`.
     """
-    now_date = now.date()
     state_ids = {s.get("id") for s in state_signals}
     records: list[dict] = []
 
     def consider(s: dict, origin: str) -> None:
         if s.get("status", "active") != "active":
             return
-        deadline_date = _parse_deadline_date(s.get("deadline_at"))
-        if deadline_date is None:
+        parsed = _parse_deadline(s.get("deadline_at"))
+        if parsed is None:
             return
-        days_until = (deadline_date - now_date).days
-        if not (-DEADLINE_TAIL_DAYS <= days_until <= horizon):
+        deadline_instant, deadline_date = parsed
+        remaining = deadline_remaining(deadline_instant, now)
+        if not (-timedelta(days=DEADLINE_TAIL_DAYS) <= remaining <= timedelta(days=horizon)):
             return
         records.append(
             {
                 "signal": s,
                 "origin": origin,
-                "days_until": days_until,
+                "days_until": remaining // _ONE_DAY,
+                "remaining": remaining,
                 "deadline_date": deadline_date,
+                "deadline_instant": deadline_instant,
             }
         )
 
@@ -710,7 +796,7 @@ def _deadline_radar(
 
     records.sort(
         key=lambda r: (
-            r["deadline_date"],
+            r["deadline_instant"],
             -r["signal"].get("updated_seq", 0),
             str(r["signal"].get("id", "")),
         )
@@ -720,18 +806,18 @@ def _deadline_radar(
 
 def _format_deadline_line(record: dict, ack_status: str = "open") -> str:
     """`<when> | <origin> | <standard index line>[ | ack:<state>]` for one hit."""
-    days = record["days_until"]
-    if days > 0:
-        when = f"due in {days}d"
-    elif days == 0:
-        when = "due today"
+    remaining = record["remaining"]
+    if remaining >= timedelta(0):
+        days = remaining // _ONE_DAY
+        when = f"due in {days}d" if days else "due in <1d"
     else:
-        when = f"PASSED {-days}d ago"
+        days = -remaining // _ONE_DAY
+        when = f"PASSED {days}d ago" if days else "PASSED <1d ago"
     line = f"{when} | {record['origin']} | {_format_signal(record['signal'])}"
     return f"{line} | ack:{ack_status}" if ack_status != "open" else line
 
 
-def _radar_ack_view(state_signals: list[dict]) -> tuple[dict[str, str], set[str]]:
+def _radar_ack_view(state_signals: list[dict], now: datetime) -> tuple[dict[str, str], set[str]]:
     """Resolve ack state for the radar, read-only.
 
     Imported lazily, and only here: `ack.py` imports this module for its archive
@@ -744,7 +830,7 @@ def _radar_ack_view(state_signals: list[dict]) -> tuple[dict[str, str], set[str]
         from ack import effective_statuses, expired_tail_already_shown, load_ack_store
 
         store = load_ack_store(STATE_DIR)
-        statuses = effective_statuses(store, state_signals)
+        statuses = effective_statuses(store, state_signals, now)
         return statuses, expired_tail_already_shown(store, statuses, STATE_DIR)
     except ValueError:
         return {}, set()
@@ -858,8 +944,8 @@ def entities_to_watch(chan_signals: list[dict], themes: list[dict]) -> list[dict
 
 
 def _print_entity_candidates_final(chan_signals: list[dict], themes: list[dict]) -> None:
-    """The final paste-ready entities_to_watch JSON array for ONE channel
-    (S12): qualifying entities (≥2 signals, same rule as
+    """The final paste-ready entities_to_watch JSON array for ONE channel:
+    qualifying entities (≥2 signals, same rule as
     _qualifying_entities) minus theme subjects. A subject is either named in a
     theme title or appears in more than half of one theme's member tags.
     Sorted count desc then entity name asc; each entry's signal_ids sorted by
@@ -949,7 +1035,7 @@ def main() -> None:
     # --ids and --theme-key take explicit ids and are drill/lookup tools, so they
     # operate on the FULL state — you can still inspect a retired (superseded)
     # signal by id. Every aggregate/triage view below operates on active-only, so
-    # retired signals never enter the landscape (A8b deliver-then-drop).
+    # retired signals never enter the landscape (deliver-then-drop).
     if "ids" in args and args.get("archive"):
         archived, skipped = _load_archive()
         _print_ids(archived, str(args["ids"]))
@@ -1037,7 +1123,7 @@ def main() -> None:
         now = datetime.now(timezone.utc)
         archived, skipped = _load_archive(only_months=_recent_archive_months(now))
         show_all = bool(args.get("all"))
-        statuses, tail_shown = _radar_ack_view(all_signals)
+        statuses, tail_shown = _radar_ack_view(all_signals, now)
         for record in _deadline_radar(all_signals, archived, now, horizon):
             status = statuses.get(record["signal"].get("id"), "open")
             if not show_all:

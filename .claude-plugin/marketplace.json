@@ -7,7 +7,7 @@
     {
       "name": "ambyt",
       "source": "./plugins/ambyt",
-      "version": "0.2.2",
+      "version": "0.2.3",
       "description": "Sync recent signals into local state and landscape files for ambient domain awareness."
     }
   ]
