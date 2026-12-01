@@ -234,7 +234,7 @@ def _created_at(signal: dict) -> datetime | None:
     """Parse a signal's server-side creation time, or None when unusable.
 
     `created_at` is deliberate: `event_time` can be future-dated by the
-    extractor (I18), and a future-dated event would keep a dead channel
+    extractor, and a future-dated event would keep a dead channel
     protected forever — the exact failure this gate exists to end.
     """
     value = signal.get("created_at")
@@ -250,7 +250,7 @@ def _created_at(signal: dict) -> datetime | None:
 def _channel_is_live(channel_signals: list[dict], cutoff: datetime) -> bool:
     """Return whether a channel still earns floor protection.
 
-    I17: without this gate the floor pins a paused channel's newest 10 signals
+    Without this gate the floor pins a paused channel's newest 10 signals
     forever, and every later sync evicts live signals to keep protecting dead
     ones. A channel is live when its newest signal was created on or after the
     cutoff. When no signal in the channel carries a usable creation time the
@@ -301,7 +301,7 @@ def _floored_trim(
 
     # A dead channel neither receives protection nor dilutes anyone else's: it
     # leaves the denominator too. Otherwise twenty paused channels would shrink a
-    # live quiet channel's floor toward zero (I17's second-order effect).
+    # live quiet channel's floor toward zero.
     cutoff = (now or datetime.now(timezone.utc)).astimezone(timezone.utc) - timedelta(days=FLOOR_LIVENESS_DAYS)
     live = [signals for signals in channels.values() if _channel_is_live(signals, cutoff)]
     active_slots = max(0, window - len(current_retired))

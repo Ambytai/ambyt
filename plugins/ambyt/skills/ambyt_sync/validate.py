@@ -14,7 +14,7 @@ Checks:
     summary / urgent_signals / active_themes / entities_to_watch.
   * referential integrity — every id / signal_id referenced exists in state,
     the referenced signal's `channel` matches the section key, and it is not a
-    retired (`status="superseded"`) signal (A8b: retired signals are dropped, not
+    retired (`status="superseded"`) signal (retired signals are dropped, not
     referenced).
   * theme exclusivity — each signal_id appears in ≤1 active_themes entry per
     channel.
@@ -23,7 +23,7 @@ Checks:
   * entities_to_watch — each entity appears in ≥2 of the channel's signals,
     verbatim from `entity_tags`, and is not a theme subject (by title or
     member-tag dominance); listed signal_ids actually carry the entity; and
-    the set is complete: every qualifying entity is listed (S12).
+    the set is complete: every qualifying entity is listed.
   * urgent_signals — ≤5 per channel; sorted importance desc / updated_seq desc;
     every referenced signal is handling=urgent in state.
   * ack state (v3) — a `handled` or `expired` signal must not appear in
@@ -49,18 +49,18 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ack import effective_statuses, load_ack_store
-from inspect import _load_archive as _load_archive_records, _parse_deadline_date, _recent_archive_months, entities_to_watch, urgent_aged_out
+from inspect import _load_archive as _load_archive_records, _parse_deadline_instant, _recent_archive_months, deadline_remaining, entities_to_watch, urgent_aged_out
 from params import MANDATORY_URGENT_DAYS, URGENT_CAP, URGENT_MAX_AGE_DAYS
 
 # Per-surface allowlists for the v3 optional annotation fields. `acknowledged`
 # is the only ack value that ever reaches a written surface: `open` carries no
 # marker, and `handled`/`expired` are suppressed out of these lists entirely.
 ALLOWED_ACK = {"urgent_signals": {"acknowledged"}, "notable_signals": {"acknowledged"}}
-# I21's deadline-lane marker. Only the urgent surface carries it, and only the
+# The deadline-lane marker. Only the urgent surface carries it, and only the
 # mandatory-deadline rule sets it.
 ALLOWED_VIA = {"deadline"}
 SUPPRESSED_ACK = {"handled", "expired"}
@@ -94,7 +94,7 @@ def _as_float(v: object) -> float:
 
 
 def _is_active(s: dict) -> bool:
-    """A8b: a retired (superseded) signal must not appear in the landscape."""
+    """A retired (superseded) signal must not appear in the landscape."""
     return s.get("status", "active") == "active"
 
 
@@ -217,7 +217,7 @@ def _validate_channel(
 ) -> list[str]:
     v: list[str] = []
     ack_statuses = ack_statuses or {}
-    anchor_date = (anchor or datetime.now(timezone.utc)).astimezone(timezone.utc).date()
+    anchor_now = (anchor or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if not isinstance(section, dict):
         return [f"[{cid}] section is not an object"]
 
@@ -246,7 +246,7 @@ def _validate_channel(
         if not _is_active(s):
             v.append(
                 f"[{cid}] {where} references {s.get('status')!r} signal {sid!r} — "
-                "retired (superseded) signals must be dropped from the landscape (A8b)"
+                "retired (superseded) signals must be dropped from the landscape"
             )
             return False
         return True
@@ -310,7 +310,7 @@ def _validate_channel(
                     "entities_to_watch excludes theme subjects"
                 )
 
-    # --- entities_to_watch: completeness (S12) — use inspect.py's shared
+    # --- entities_to_watch: completeness — use inspect.py's shared
     # helper so title and member-tag subject exclusions cannot drift.
     listed_entities = {e.get("entity", "") for e in section.get("entities_to_watch") or []}
     for ent, expected in expected_entities.items():
@@ -318,7 +318,7 @@ def _validate_channel(
             v.append(
                 f"[{cid}] entity {ent!r} qualifies for entities_to_watch "
                 f"({len(expected['signal_ids'])} signals, not a theme subject) but is missing "
-                "— the set must be complete (S12)"
+                "— the set must be complete"
             )
 
     # --- urgent_signals: cap, sort, handling source ---
@@ -332,10 +332,11 @@ def _validate_channel(
         archived = sid not in by_id and sid in archive_by_id
         if _ref_ok(sid, "urgent_signals", allow_archived_deadline=v3):
             s = by_id.get(sid) or archive_by_id.get(sid)
-            deadline = _parse_deadline_date(s.get("deadline_at"))
+            deadline = _parse_deadline_instant(s.get("deadline_at"))
             # A brief signal may appear here only when its deadline is inside the
             # mandatory band.  This is the v3 exception to the v2 handling rule.
-            mandatory = v3 and deadline is not None and 0 <= (deadline - anchor_date).days <= MANDATORY_URGENT_DAYS
+            # Same instant rule as the radar that forced it in.
+            mandatory = v3 and deadline is not None and timedelta(0) <= deadline_remaining(deadline, anchor_now) <= timedelta(days=MANDATORY_URGENT_DAYS)
             if s.get("handling") != "urgent" and not mandatory:
                 v.append(
                     f"[{cid}] urgent_signals includes {sid!r} whose handling is "
@@ -397,7 +398,7 @@ def _validate_ack_fields(cid: str, surface: str, entries: list[dict], ack_status
             v.append(
                 f"[{cid}] {surface} includes {sid!r}, whose ack state is "
                 f"{effective!r} — handled and expired signals must be suppressed "
-                "from the action surfaces (S13)"
+                "from the action surfaces"
             )
     return v
 
@@ -414,7 +415,7 @@ def _validate_cross_channel(cc: dict, by_id: dict[str, dict]) -> list[str]:
             elif not _is_active(s):
                 v.append(
                     f"[cross_channel] links {s.get('status')!r} signal {sid!r} — "
-                    "retired (superseded) signals must be dropped (A8b)"
+                    "retired (superseded) signals must be dropped"
                 )
             else:
                 chans.add(s.get("channel"))

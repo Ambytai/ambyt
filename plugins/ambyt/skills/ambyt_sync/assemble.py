@@ -11,7 +11,7 @@ prose and writes ambyt_landscape.json. The model's entire output is the
 draft and the prose map — every structured write happens here, in code.
 The pure computation functions at the top are individually unit-tested.
 
-The finish step also applies the S13 ack rules, in a fixed order: suppress
+The finish step also applies the ack rules, in a fixed order: suppress
 `handled`/`expired` from the action surfaces, then sort, then cap. Theme
 membership is never filtered by ack state.
 """
@@ -92,7 +92,7 @@ def signal_entry(signal: dict) -> dict:
         "created_at": created.date().isoformat() if created else None,
         "annotations": dict(signal.get("annotations") or {}),
     }
-    # Provenance flag (I16): present only when true — the publisher is an
+    # Provenance flag: present only when true — the publisher is an
     # interested party in a claim about the world beyond itself.
     if signal.get("interested_party"):
         entry["interested_party"] = True
@@ -533,14 +533,14 @@ def mandatory_deadline_records(radar: list[dict], ack_statuses: dict[str, str]) 
         # Forward band only: a just-passed deadline (the radar's tail) is
         # awareness, not a mandatory urgent — the design's rule is "upcoming
         # within the band", so bound below at 0.
-        if not (0 <= record["days_until"] <= MANDATORY_URGENT_DAYS):
+        if not (timedelta(0) <= record["remaining"] <= timedelta(days=MANDATORY_URGENT_DAYS)):
             continue
         if status in ("handled", "expired"):
             continue
         # Final nag: an acknowledged obligation stops being forced urgent until
         # it is imminent, then returns in every run's urgent list until it is
         # handled or expires.
-        if status == "acknowledged" and record["days_until"] > ACK_FINAL_NAG_DAYS:
+        if status == "acknowledged" and record["remaining"] > timedelta(days=ACK_FINAL_NAG_DAYS):
             continue
         selected.append(record)
     return selected
@@ -666,7 +666,7 @@ def _grounded_entry(signal: dict) -> dict:
 
 
 def _carried_with_titles(themes: list[dict], by_id: dict[str, dict]) -> list[dict]:
-    """Attach `{id, title}` members to carried themes (I22b).
+    """Attach `{id, title}` members to carried themes.
 
     Cluster candidates already ship titles, so judging a proposed birth is a
     single read while judging a thin carried theme required a per-id drill.
@@ -873,7 +873,7 @@ def _final_delta(prior: dict, channels: dict[str, dict]) -> dict:
 def _theme_set_turned_over(prior_themes: list[dict], final_themes: list[dict]) -> bool:
     """Did this channel's theme set change materially since the prior landscape?
 
-    The predicate is deliberately blunt and mechanical (I22a): it is true when a
+    The predicate is deliberately blunt and mechanical: it is true when a
     theme name appears or disappears — a birth, a death, or a rename — or when a
     surviving theme LOST a member. A theme that only gained members is ordinary
     accretion, and a summary written last run usually still reads true, so pure
@@ -929,7 +929,7 @@ def build_finish(
     for record in mandatory_deadline_records(radar, ack_statuses):
         mandatory_by_channel.setdefault(str(record["signal"].get("channel")), []).append(record)
 
-    # I17: the finish key set is "channels with something to say" — active
+    # The finish key set is "channels with something to say" — active
     # signals, drafted themes, or a forced deadline whose signal already left
     # the window. Unioning in the PRIOR landscape's keys (as this did) made an
     # emptied channel self-perpetuate with model-written padding forever.
@@ -1012,7 +1012,7 @@ def build_finish(
             entry = {"id": sid, "why": prior_urgent.get(sid, {}).get("why", "")}
             if ack_statuses.get(sid) == "acknowledged":
                 entry["ack"] = "acknowledged"
-            # I21, mark don't gate: only an entry the deadline rule FORCED in
+            # Mark, don't gate: only an entry the deadline rule FORCED in
             # gets the lane marker. A signal that is urgent on its own merits
             # and merely carries a date is an incident, not a dated obligation.
             if sid in mandatory_meta and sid not in ordinary_by_id:
@@ -1041,7 +1041,7 @@ def build_finish(
         summary_slot = {"slot": f"channels.{channel}.summary"}
         if "summary" in prior_section:
             summary_slot["value"] = prior_section.get("summary", "")
-            # I22a: a pre-filled summary is only safe to reuse while the channel's
+            # A pre-filled summary is only safe to reuse while the channel's
             # storyline set held still. The flag is advisory — it tells the prose
             # turn which reused paragraphs to re-read, not which to rewrite.
             if _theme_set_turned_over(prior_themes, finalized_themes):
@@ -1224,7 +1224,7 @@ def main() -> None:
         existing = _load_json(LANDSCAPE_PATH, required=False)
         if existing is not None and existing.get("updated_through_seq") != skeleton["updated_through_seq"]:
             _atomic_write_json(PRIOR_BACKUP_PATH, existing)
-        # Same crash-safety contract as the ack store (F3): a partial landscape
+        # Same crash-safety contract as the ack store: a partial landscape
         # write would hard-fail every later _load_json of the prior.
         written = _apply_prose(skeleton, slots, prose)
         _atomic_write_json(LANDSCAPE_PATH, written)
