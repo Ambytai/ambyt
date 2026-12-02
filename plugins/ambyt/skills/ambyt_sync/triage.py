@@ -33,19 +33,20 @@ channel, so the landscape is synthesized per channel):
                       --channel so the consumer can inspect a channel's
                       retirements and spot a wrong supersede.
 
-Landscape-synthesis helpers (pre-compute the deterministic selection/sort the
-skill's rules require, so the agent doesn't do it by hand):
+Debug views of the landscape rules. `assemble.py` calls the same logic as
+library functions and builds every landscape field itself; nothing these
+flags print is meant to be pasted into a landscape. Use them to check by
+hand why a rule came out the way it did:
 
     --entity-candidates   Per channel, list entities qualifying for
                           `entities_to_watch` under the count rule (appear in
                           ≥2 signals in that channel), names taken verbatim
                           from `entity_tags`, with supporting signal IDs.
                           With `--channel <id> --themes <JSON>` also given,
-                          instead emits the final paste-ready
-                          `entities_to_watch` JSON array for that one channel
-                          — the theme-subject exclusion applied, the set
-                          complete (no top-N cap) — meant to be pasted
-                          verbatim as the channel's `entities_to_watch`.
+                          instead emits the final `entities_to_watch` JSON
+                          array for that one channel — the theme-subject
+                          exclusion applied, the set complete (no top-N
+                          cap) — exactly what the finish step computes.
         --themes <JSON>       The channel's draft themes as a JSON array of
                                `{theme, signal_ids}` objects. A legacy plain
                                title blob remains accepted for title matching,
@@ -87,7 +88,7 @@ skill's rules require, so the agent doesn't do it by hand):
                           --entity/--signal-type/--since/--until are ignored
                           outside --archive mode.
     --deadlines           The deadline radar. Read mode over BOTH state and
-                          the archive — the first inspect mode to read both —
+                          the archive — the first triage mode to read both —
                           keyed on the explicit `deadline_at` field (never
                           `event_time`). Lists every **active** signal whose
                           `deadline_at` instant is at most 7 days past and
@@ -104,8 +105,9 @@ skill's rules require, so the agent doesn't do it by hand):
                           (state) or `archived`. Superseded/moved/cancelled
                           deadlines never appear (status must be active in both
                           sources); a null `deadline_at` never qualifies. The
-                          archive scan is bounded to the current + prior month's
-                          files. Ack-aware: a signal the user marked
+                          archive is read by deadline, not by the month a
+                          signal was archived (see the deadline index,
+                          ambyt_archive/deadlines.json). Ack-aware: a signal the user marked
                           `handled` is hidden, and an `expired` signal's
                           passed-deadline tail is printed on the first run after
                           it expired and suppressed on every later run — without
@@ -122,8 +124,11 @@ skill's rules require, so the agent doesn't do it by hand):
                                                    handled ones and already-shown
                                                    expired tails.
     --now                 Print the current UTC time as ISO-8601 seconds with a
-                          trailing Z (`YYYY-MM-DDTHH:MM:SSZ`), for the
-                          landscape's `as_of`. Needs no state file.
+                          trailing Z (`YYYY-MM-DDTHH:MM:SSZ`). Needs no
+                          state file.
+    --state-dir           Print the resolved state directory
+                          (AMBYT_STATE_DIR, else ~/.ambyt). Needs no
+                          state file.
 
 Precedence: --now > --archive --ids > --ids > --channels > --theme-key > --retired-since >
 --landscape-survivors > --archive > --deadlines > --entity-candidates >
@@ -554,8 +559,8 @@ def _load_archive(only_months: set[str] | None = None) -> tuple[list[dict], int]
     Missing/empty archive dir returns ([], 0), not an error.
 
     `only_months` (a set of `YYYY-MM` file stems) bounds the scan to those
-    monthly files — the deadline radar passes the recent months so it never
-    walks a multi-year archive (scoping decision 3). None reads every file
+    monthly files — the deadline loader passes the files its deadline index
+    points to, so it never walks a multi-year archive. None reads every file
     (the default `--archive` behavior).
     """
     if not ARCHIVE_DIR.is_dir():
@@ -582,9 +587,17 @@ def _load_archive(only_months: set[str] | None = None) -> tuple[list[dict], int]
                 skipped += 1
                 continue
             existing = by_id.get(sid)
-            if existing is None or entry.get("archived_at", "") > existing.get("archived_at", ""):
+            # On a tie the later line wins: files are read in month order and
+            # appended in time order, so it is the later write.
+            if existing is None or _archived_at(entry) >= _archived_at(existing):
                 by_id[sid] = entry
     return list(by_id.values()), skipped
+
+
+def _archived_at(entry: dict) -> str:
+    """An archive record's `archived_at` for ordering; malformed values sort first."""
+    value = entry.get("archived_at")
+    return value if isinstance(value, str) else ""
 
 
 def _print_archive(signals: list[dict]) -> None:
@@ -711,20 +724,195 @@ def deadline_days_until(instant: datetime, now: datetime) -> int:
     return deadline_remaining(instant, now) // _ONE_DAY
 
 
-def _recent_archive_months(now: datetime) -> set[str]:
-    """The current and prior month as `YYYY-MM` file stems.
+def _in_radar_window(remaining: timedelta, horizon: int) -> bool:
+    """The radar's window: at most `DEADLINE_TAIL_DAYS` past, `horizon` days ahead."""
+    return -timedelta(days=DEADLINE_TAIL_DAYS) <= remaining <= timedelta(days=horizon)
 
-    Bounds the radar's archive scan (scoping decision 3): a near-future deadline
-    was, in the common case, evicted recently, so scanning the current + prior
-    month's archive files covers it without walking the whole archive. The
-    horizon filter in `_deadline_radar` is the real bound; this only limits I/O.
+
+def _deadline_in_radar_window(deadline_at: object, now: datetime, horizon: int) -> bool:
+    """Whether a raw `deadline_at` value lands in the radar window at `now`."""
+    instant = _parse_deadline_instant(deadline_at)
+    return instant is not None and _in_radar_window(deadline_remaining(instant, now), horizon)
+
+
+# --- The archive's deadline index --------------------------------------------
+#
+# Archive files are named by the month a signal was ARCHIVED, which says
+# nothing about when its deadline falls: a platform notice published eight
+# weeks ahead and trimmed early sits in an old month's file while its date
+# approaches. So the deadline readers (the radar, the finish step's mandatory
+# urgents, the validator) choose files by deadline, through a small index
+# `ambyt_archive/deadlines.json`:
+#
+#   {"version": 1,
+#    "files": {"2026-10.jsonl": <byte size>, ...},
+#    "deadlines": {"<id>": {"deadline_at": ..., "archived_at": ..., "file": ...}}}
+#
+# `deadlines` holds the NEWEST archived snapshot of every id whose newest
+# snapshot carries a deadline (newest `archived_at` wins, the same rule as
+# `_load_archive`). `files` records the size of every archive file the index
+# accounts for. sync.py writes the index right after it appends evicted
+# signals. A reader trusts the index only while `files` matches the archive
+# directory exactly — same files, same sizes; otherwise it reads the whole
+# archive. The archive files stay the source of truth; the index only limits
+# how many of them a run reads.
+
+DEADLINE_INDEX_NAME = "deadlines.json"
+_DEADLINE_INDEX_VERSION = 1
+
+
+def _archive_file_sizes(archive_dir: Path) -> dict[str, int]:
+    sizes: dict[str, int] = {}
+    for path in sorted(archive_dir.glob("*.jsonl")):
+        try:
+            sizes[path.name] = path.stat().st_size
+        except OSError:
+            continue
+    return sizes
+
+
+def load_deadline_index(archive_dir: Path) -> dict | None:
+    """The deadline index, or None when it is missing, malformed, or out of date.
+
+    Out of date means its `files` sizes do not match the archive directory
+    exactly — a file appended, added or removed since the index was written.
     """
-    cur = now.strftime("%Y-%m")
-    if now.month == 1:
-        prior = f"{now.year - 1:04d}-12"
+    try:
+        index = json.loads((archive_dir / DEADLINE_INDEX_NAME).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(index, dict) or index.get("version") != _DEADLINE_INDEX_VERSION:
+        return None
+    files = index.get("files")
+    deadlines = index.get("deadlines")
+    if not isinstance(files, dict) or not isinstance(deadlines, dict):
+        return None
+    for entry in deadlines.values():
+        if not isinstance(entry, dict) or not isinstance(entry.get("file"), str) or entry["file"] not in files:
+            return None
+    if files != _archive_file_sizes(archive_dir):
+        return None
+    return index
+
+
+def _index_entry(record: dict, file_name: str) -> dict | None:
+    if not record.get("deadline_at"):
+        return None
+    return {"deadline_at": record.get("deadline_at"), "archived_at": _archived_at(record), "file": file_name}
+
+
+def build_deadline_index(archive_dir: Path) -> dict:
+    """Build the index from every archive file (the full read it replaces)."""
+    newest: dict[str, tuple[str, dict | None]] = {}
+    sizes: dict[str, int] = {}
+    for path in sorted(archive_dir.glob("*.jsonl")):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        sizes[path.name] = len(data)
+        for line in data.decode("utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            sid = entry.get("id") if isinstance(entry, dict) else None
+            if not isinstance(sid, str) or not sid:
+                continue
+            at = _archived_at(entry)
+            if sid not in newest or at >= newest[sid][0]:  # same rule as _load_archive
+                newest[sid] = (at, _index_entry(entry, path.name))
+    return {
+        "version": _DEADLINE_INDEX_VERSION,
+        "files": sizes,
+        "deadlines": {sid: entry for sid, (_at, entry) in sorted(newest.items()) if entry is not None},
+    }
+
+
+def update_deadline_index(
+    archive_dir: Path,
+    index_before: dict | None,
+    file_name: str | None = None,
+    appended: list[dict] | None = None,
+    appended_bytes: int | None = None,
+) -> None:
+    """Write the index after sync.py appended `appended` to `file_name`.
+
+    `index_before` is `load_deadline_index` read just before the append. When it
+    was valid, the appended records are applied to it: they carry the newest
+    `archived_at`, so each one replaces its id's entry, or removes it when the
+    new snapshot has no deadline. Otherwise the index is rebuilt from every
+    file, which is also how an archive written before the index existed gets
+    one. `appended_bytes` is how much this append wrote: when the file grew by
+    anything else (another run appending at the same time), the index is
+    rebuilt rather than updated, so it never vouches for records it lacks.
+    Writes atomically; raises OSError on failure, which the caller reports
+    without failing the sync — a stale index is simply not trusted.
+    """
+    if not archive_dir.is_dir():
+        return
+    if index_before is not None and file_name is None:
+        return  # nothing appended, and the index already matches the archive
+    size_after: int | None = None
+    if index_before is not None and file_name is not None:
+        size_after = (archive_dir / file_name).stat().st_size
+        if appended_bytes is not None and size_after != index_before["files"].get(file_name, 0) + appended_bytes:
+            index_before = None
+    if index_before is None:
+        index = build_deadline_index(archive_dir)
     else:
-        prior = f"{now.year:04d}-{now.month - 1:02d}"
-    return {cur, prior}
+        index = {
+            "version": _DEADLINE_INDEX_VERSION,
+            "files": dict(index_before["files"]),
+            "deadlines": dict(index_before["deadlines"]),
+        }
+        for record in appended or []:
+            sid = record.get("id")
+            if not sid:
+                continue
+            entry = _index_entry(record, file_name)
+            if entry is None:
+                index["deadlines"].pop(sid, None)
+            else:
+                index["deadlines"][sid] = entry
+        index["files"][file_name] = size_after
+    target = archive_dir / DEADLINE_INDEX_NAME
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(index, sort_keys=True) + "\n")
+    os.replace(tmp, target)
+
+
+def _load_deadline_archive(now: datetime, horizon: int = RADAR_HORIZON_DAYS) -> tuple[list[dict], int]:
+    """The archived records the deadline radar needs, whichever month archived them.
+
+    Returns (records, skipped_count): the newest archived snapshot of every id
+    whose `deadline_at` lands in the radar window at `now`. Through a valid
+    deadline index it reads only the files holding such a snapshot; without
+    one it reads the whole archive. Both paths return the same records. The
+    radar, the finish step's mandatory urgents and the validator all call this
+    one loader, so none of them can see a deadline the others miss.
+    """
+    index = load_deadline_index(ARCHIVE_DIR)
+    if index is None:
+        archived, skipped = _load_archive()
+        wanted = None
+    else:
+        wanted = {
+            sid for sid, entry in index["deadlines"].items()
+            if _deadline_in_radar_window(entry.get("deadline_at"), now, horizon)
+        }
+        files = {Path(index["deadlines"][sid]["file"]).stem for sid in wanted}
+        if not files:
+            return [], 0
+        archived, skipped = _load_archive(only_months=files)
+    records = [
+        s for s in archived
+        if (wanted is None or s.get("id") in wanted)
+        and _deadline_in_radar_window(s.get("deadline_at"), now, horizon)
+    ]
+    return records, skipped
 
 
 def _deadline_radar(
@@ -774,7 +962,7 @@ def _deadline_radar(
             return
         deadline_instant, deadline_date = parsed
         remaining = deadline_remaining(deadline_instant, now)
-        if not (-timedelta(days=DEADLINE_TAIL_DAYS) <= remaining <= timedelta(days=horizon)):
+        if not _in_radar_window(remaining, horizon):
             return
         records.append(
             {
@@ -1109,7 +1297,7 @@ def main() -> None:
             print(f"warning: skipped {skipped} malformed archive line(s)", file=sys.stderr)
         return
 
-    # --deadlines reads state AND archive (the first inspect mode to read both),
+    # --deadlines reads state AND archive (the first triage mode to read both),
     # keyed on the explicit deadline_at field. all_signals is the full state
     # (incl. retired) on purpose: the radar filters active internally, and a
     # retired-in-state id must still block its stale archive snapshot.
@@ -1121,7 +1309,7 @@ def main() -> None:
             except ValueError:
                 _die(f"--horizon requires an integer, got {args['horizon']!r}")
         now = datetime.now(timezone.utc)
-        archived, skipped = _load_archive(only_months=_recent_archive_months(now))
+        archived, skipped = _load_deadline_archive(now, horizon)
         show_all = bool(args.get("all"))
         statuses, tail_shown = _radar_ack_view(all_signals, now)
         for record in _deadline_radar(all_signals, archived, now, horizon):

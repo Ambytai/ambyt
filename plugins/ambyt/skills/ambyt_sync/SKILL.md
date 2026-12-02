@@ -1,14 +1,16 @@
 ---
 name: ambyt-sync
 description: Sync recent Ambyt signals into local state and landscape files for ambient domain awareness. Use on a schedule, when the user asks what's new, when ambyt_state.json is stale, or when the user responds to surfaced signals — done, not relevant, noted.
-last_updated: 2026-11-29  # bump on every edit — scheduled runs stamp this into their log to detect stale-skill runs
+last_updated: 2026-12-01  # bump on every edit — scheduled runs stamp this into their log to detect stale-skill runs
 ---
 
 # Ambyt Sync
 
 Fetch recent signals from Ambyt and write them to local state files so you have ambient awareness of what's happening in your domain without needing to search.
 
-The landscape build is a **mechanical pipeline with two small LLM turns**. Code (`assemble.py`) computes everything computable — carryover, clustering, ordering, trend, urgents, notables, entities, deltas — and you supply exactly two things: a **membership draft** (which signals belong to which theme) and a **prose map** (summaries and "why" lines). You never write or edit `ambyt_landscape.json` by hand; the tooling writes it, and `validate.py` backstops the result.
+The landscape build is a **mechanical pipeline with two small LLM turns**. Code (`assemble.py`) computes everything computable — carryover, clustering, ordering, trend, urgents, notables, entities, deltas — and you supply exactly two things: a **membership draft** (which signals belong to which theme) and a **prose map** (summaries and "why" lines). You never write or edit `ambyt_landscape.json` by hand; the tooling writes it, and `validate.py` checks it.
+
+**The scripts are the spec.** Where this file says a script computes, checks or prints something, the script's own header and messages are the full detail; read them only when you need that detail, and trust them over this file if the two ever disagree.
 
 ## When to run
 
@@ -40,12 +42,12 @@ The landscape build is a **mechanical pipeline with two small LLM turns**. Code 
    **Resolve two paths once, robustly, at the start of the run** — the **skill directory** (where the scripts live) and the **state directory** (where state + landscape persist) — then reuse both for the whole run (don't re-derive). They must work across hosts (Claude Code, Cowork, Desktop).
 
    *Skill directory.* The path in this skill's header is a *host* path that may not exist inside a sandboxed runtime — e.g. **Cowork mounts the plugin elsewhere than the header reports**, so blindly using the header path fails with file-not-found. Resolve it:
-   - Try the directory this `SKILL.md` was loaded from. If `sync.py` exists there, use it.
-   - Otherwise locate the script, scoping the search to likely roots first to avoid a full-filesystem scan: `find "$HOME" /sessions /workspace -path '*/ambyt_sync/sync.py' 2>/dev/null | head -1`; only if that returns nothing, fall back to `find / -path '*/ambyt_sync/sync.py' 2>/dev/null | head -1`. Use the directory containing the result.
+   - Try the directory this `SKILL.md` was loaded from. If `triage.py` exists there, use it.
+   - Otherwise locate the script, scoping the search to likely roots first to avoid a full-filesystem scan: `find "$HOME" /sessions /workspace -path '*/ambyt_sync/triage.py' 2>/dev/null | head -1`; only if that returns nothing, fall back to `find / -path '*/ambyt_sync/triage.py' 2>/dev/null | head -1`. Use the directory containing the result. (Search for `triage.py`, not `sync.py`: an older copy of the scripts has `sync.py` but not the current script set.)
    - In sandboxed hosts where the **Read tool** can't open files at the resolved path (e.g. Cowork `/sessions/...`), read the scripts via the shell (`cat <skill-dir>/sync.py`) instead.
-   - Cache that `<skill-dir>` for all `sync.py` / `assemble.py` / `inspect.py` / `validate.py` calls this run.
+   - Cache that `<skill-dir>` for all `sync.py` / `assemble.py` / `triage.py` / `validate.py` / `ack.py` calls this run.
 
-   *State directory.* Run `python <skill-dir>/inspect.py --state-dir` and cache the result as `<state-dir>`. This is where `ambyt_state.json` (raw rolling window), `ambyt_landscape.json` (synthesized view), and `ambyt_archive/` (evicted-signal history) live — a **stable** location (default `~/.ambyt/`, override with `AMBYT_STATE_DIR`), deliberately **not** the cwd, so prior state and landscape survive a run launched from any working directory (e.g. a scheduled run, whose cwd is arbitrary). The scripts resolve state themselves.
+   *State directory.* Run `python <skill-dir>/triage.py --state-dir` and cache the result as `<state-dir>`. This is where `ambyt_state.json` (raw rolling window), `ambyt_landscape.json` (synthesized view), and `ambyt_archive/` (evicted-signal history) live — a **stable** location (default `~/.ambyt/`, override with `AMBYT_STATE_DIR`), deliberately **not** the cwd, so prior state and landscape survive a run launched from any working directory (e.g. a scheduled run, whose cwd is arbitrary). The scripts resolve state themselves.
 
    **Persistence check on sandboxed hosts.** The default `~/.ambyt/` is correct for long-lived hosts (a laptop, server, or cron box). But on an **ephemeral sandbox** the resolved `<state-dir>` may sit under a teardown-on-exit home — e.g. Cowork resolves it to `/sessions/<id>/.ambyt`, which is **wiped between sessions**, so every scheduled run there cold-starts. If `<state-dir>` looks like a temporary sandbox path **and** a mounted/persistent folder is available (e.g. the user's project folder), set `AMBYT_STATE_DIR` to that folder before invoking the scripts so state actually carries over. When in doubt, ask the user where state should persist.
 
@@ -62,78 +64,75 @@ The landscape build is a **mechanical pipeline with two small LLM turns**. Code 
 
    Bash equivalent for inline invocation: `AMBYT_URL=... AMBYT_SYNC_GRANT=... python <skill-dir>/sync.py` (the leading assignments scope the vars to the single command, not your session).
 
-   The script reads/writes `ambyt_state.json` in `<state-dir>`, fetches new signals via the REST API, pages as needed, merges, trims to the rolling window of 100, and writes the state file. The trim reserves a per-channel floor so a high-volume channel cannot evict a low-volume channel to zero; before any trim actually drops a signal, it is appended to the local monthly archive (`<state-dir>/ambyt_archive/YYYY-MM.jsonl`), so trimming is never outright deletion. All mechanical — no LLM judgment required. (Window size, floor, and every other tuning knob live in `params.py`; `python <skill-dir>/params.py` prints them. They are designer-owned — never change them for a user.)
+   The script fetches, merges, trims the rolling window and archives whatever the trim drops — all mechanical. Tuning knobs live in `params.py` (`python <skill-dir>/params.py` prints them); they are designer-owned — never change them for a user. It prints one line:
 
-   It prints one line to stdout:
    ```
    synced <N> new, <M> re-updated, <K> superseded, cursor=<seq:X>, last_new_signal_at=<timestamp|never>
    ```
-   **The three counts are distinct on purpose:** *new* = first-seen signals; *re-updated* = signals you already had that the server re-delivered because they changed (merged sources, re-synthesis — old news, not breaking); *superseded* = delivered records marked retired by a lifecycle event. A signal the server re-delivers after the trim moved it to the archive counts as *re-updated*, never *new* — it is old news returning, and the line adds `returned <R>` (a subset of re-updated). When the trim evicted signals, the line gains `archived <M>`; when the per-channel floor changed what was kept, `floor protected <K>`.
 
-   On any error (auth failure, server unreachable, etc.) it exits non-zero with the error on stderr. Surface the stderr message to the user and stop — do not attempt to recover in the agent loop. For an expired-grant error, mint a fresh grant and retry once.
+   *New* are first-seen signals. *Re-updated* are signals you already had that the server re-delivered because they changed — old news, not breaking, even when they come back from the archive (`returned`). Optional fields such as `returned` and `archived` may appear before `cursor`; `sync.py`'s header explains them.
 
-3. **Stop only if nothing changed — including by the passage of time.** When both the new and re-updated counts are 0, run `python <skill-dir>/assemble.py --gate` (cheap, reads only, writes nothing). It reports `"stale": false` or `"stale": true` with the evidence: pending ack transitions (an expiry that just happened), a deadline that newly entered the mandatory band, an acknowledged deadline entering its final-nag window, an expired tail not yet shown once, or an undated urgent that has aged out of the urgent list (`aged_out_urgents`). If the gate says `false`, stop: `last_sync` was refreshed and no landscape update is needed — **leave `ambyt_landscape.json` untouched, including its `as_of`** (`as_of` records *when the landscape content was synthesized*, not when you last polled; a stale `as_of` on a skip run is correct, not a bug). If the gate says `true`, run the landscape update below even though no signals arrived — time alone changed what the landscape should say, and the run is usually trivial (carryover everything, keep all prose).
+   On any error it exits non-zero with the message on stderr. If the message is `ambyt auth failed: …`, the grant has most likely expired: mint a fresh one and retry once. Otherwise surface the message to the user and stop — do not try to recover in the agent loop.
 
-## Landscape update (when new or re-updated signals arrived)
+3. **Stop only if nothing changed — including by the passage of time.** When both the new and re-updated counts are 0, run `python <skill-dir>/assemble.py --gate` (cheap, reads only, writes nothing). It prints `"stale": false` or `"stale": true`, with the evidence. If `false`, stop: `last_sync` was refreshed and the landscape needs no update — **leave `ambyt_landscape.json` untouched, including its `as_of`**, which records when the content was synthesized, not when you last polled. If `true`, run the landscape update below even though no signals arrived — time alone changed what the landscape should say, and the run is usually trivial (keep all carried themes and all prose).
 
-Five steps: **`--pre` → your membership draft → `--finish` → your prose map → `--finish --prose`** (which writes the file), then validate. The pipeline handles carryover, drops, ordering, trend, urgents, notables, entities, and deltas — do not compute any of those by hand, and do not Read or edit the landscape file directly.
+## Landscape update (when new or re-updated signals arrived, or the gate said stale)
 
-4. **Run `python <skill-dir>/assemble.py --pre`** and read its JSON output (stdout; it writes nothing). It is your complete working set, per channel:
+Five steps: **`--pre` → your membership draft → `--finish` → your prose map → `--finish --prose`** (which writes the file), then validate. Do not compute carryover, ordering, trend, urgents, notables, entities or deltas yourself, and do not Read or edit the landscape file directly.
 
-   - `carryover.themes` — each prior theme with its surviving `signal_ids`. **This IS the placement carryover**: every listed signal stays in its listed theme.
-   - `carryover.drops` — prior-landscape ids no longer usable, each with a reason: `trimmed` (left the window) or `superseded` (retired by a lifecycle event). **Review every `superseded` drop**: a supersede deletes a fact from the landscape, so confirm the successor really restates the same fact in a later state. To see both records, use `inspect.py --ids <old,new>` — it reads state first and falls back to the archive automatically, so it resolves either kind. Flag anything that looks wrong to the user rather than silently accepting it. A carried theme may come back **name-only** (`signal_ids` empty — every member left the window): that is an invitation to repopulate it with fitting new signals, or omit it from your draft if nothing fits.
-   - `retirements_to_review` — themes being retired for inactivity (no new member in the retire window). Mechanical; they will be dropped. Mention notable ones to the user if the storyline mattered.
-   - `new_signals` / `updated_signals` — this run's arrivals, already split (updated = old signals re-delivered; they are usually already placed via carryover).
-   - `unthemed` + `cluster_candidates` — the unplaced pool, plus mechanically-detected groups (same type + shared entities, across the window **and** the recent archive) big enough to become a theme. A candidate's `resembles` hint (present only when surviving prior-theme members exist to compare against) is an **entity-overlap pointer, not a placement recommendation**: check that theme first, but verify against the actual records — shared entities are not shared storylines, and hints can be wrong in bulk when a carried signal is broadly tagged. Candidate members are `{id, title, origin}`; **only `in_window_member_ids` can go in a draft** — archived members are history (they feed `prior_support`), not draftable ids.
-   - `urgent_candidates` + `deadline_hits` — pre-sorted and pre-selected, each carrying `what_changed` / `why_it_matters` (and for deadline hits, the date and an `origin` of `in-window` or `archived`). You do not choose urgents; the finish step assembles the urgent list itself, including mandatory deadline additions.
-   - `lifecycle` — computed trend per theme, plus `fading`, `retire`, and `rename_eligible` lists.
-   - `delta_precompute` — movement inputs; informational.
+4. **Run `python <skill-dir>/assemble.py --pre`** and read its JSON output (stdout; it writes nothing). It is your complete working set, per channel. It is data, not prose, and at high churn it is large: slice it with short scripts (per-section views, one line per signal) rather than reading it top to bottom (`assemble.py`'s header lists its keys). What needs your judgment in it:
 
-   **Two working rules for reading it.** The working set is data, not prose — at high churn it can be large, so slice it with short scripts (per-section views, one line per signal) rather than reading the JSON linearly. And every signal entry carries `created_at` (its creation date): **the 14-day freshness clock.** A theme in your draft must have at least one member created within the last 14 days — the finish step rejects one that doesn't — so check `created_at` before building a theme out of older material. (A signal can be a *new arrival* in this sync and still be weeks old by creation.)
+   - **`carryover.themes`** — each prior theme with its surviving members. Every listed signal stays in its listed theme. Draft from `signal_ids`; `named_member_ids` is bookkeeping the code keeps. A theme that comes back **name-only** (no members left) is an invitation: repopulate it with fitting new signals (at least two, as for any theme), or leave it out of your draft if nothing fits.
+   - **`carryover.drops` with reason `superseded`** — a supersede deletes a fact from the landscape, so check each one: does the successor really restate the same fact in a later state? `triage.py --ids <old,new>` shows both records (it falls back to the archive). Flag anything that looks wrong to the user rather than silently accepting it.
+   - **`retirements_to_review`** — themes the code is retiring for inactivity. Mention the ones whose storyline mattered.
+   - **`new_signals` / `updated_signals`** — this run's arrivals. Updated ones are usually already placed through carryover; new ones are yours to place.
+   - **`unthemed` and `cluster_candidates`** — the unplaced pool and the groups the code proposes as themes. A candidate's `resembles` hint points at a prior theme with overlapping entities; check that theme first, but shared entities are not a shared storyline, and the hint can be wrong in bulk. Only a candidate's `in_window_member_ids` can go in a draft; its archived members are history.
+   - **`created_at` — the 14-day freshness clock.** Each theme in your draft needs at least one member created within the last 14 days, or the finish step rejects it. For carried themes the code has already applied this clock: the stale ones are in `lifecycle.retire`. For a theme you create or refill, check `created_at` on the new and unthemed signals you put in it; a signal can arrive in this sync and still be weeks old.
 
-5. **The judgment turn — theme membership only.** Build, per channel, the list of themes and their member ids. **You have full membership authority**: cluster candidates are *proposals* — accept them, prune or extend their members, promote a subset, or create a theme the clusterer never proposed. The mechanics:
+   From `lifecycle` you need only the `retire` and `rename_eligible` lists (step 5). Everything else in the working set (urgent candidates, deadline hits, trends, delta inputs) is computed for the finish step; you do not choose urgents. One exception: a `deadline_hits` entry whose date has passed and whose `annotations.ack` is `expired` appears only on the first run after it lapsed, and never in the landscape, so mention it once, as passed, wherever this run reports to the user.
+
+5. **The judgment turn — theme membership only.** Build, per channel, the list of themes and their member ids. **You have full membership authority**: cluster candidates are *proposals* — accept them, prune or extend their members, promote a subset, or create a theme the clusterer never proposed.
    - Keep every carried signal in its carried theme. Place each new signal into the best-fitting theme (carried or one you're creating this run), or leave it unthemed — unthemed is a legitimate outcome, and **a majority unthemed is normal at volume** (important ones surface mechanically as notables).
-   - Aim for ≥3 members per new theme; 2 is acceptable when the storyline is genuinely one story; **never single-member themes, never empty themes — this applies to carried themes too**: a carried theme down to one member is omitted from the draft (its signal stays reachable and may surface as a notable). Mention any theme you chose to omit in that channel's summary, so a reader sees the storyline ended rather than vanished. All drafted ids must be in-window.
-   - Name new themes as concise, human-readable noun phrases in sentence case (e.g. `Google ad platform product updates`), **matching the naming convention already in the file** if it differs; **reuse every persisting theme's name verbatim**. (Case has no mechanical significance — names are matched verbatim either way — so the convention exists purely for the humans and brief-writers who read them.) You may rename a theme **only if it appears in `lifecycle.rename_eligible`** — an illegal rename is rejected by the finish step.
-   - Omit themes listed in `lifecycle.retire`, and any theme you cannot give a member created within 14 days.
-   - Do **not** order themes, assign trend, pick urgents or notables, or build entity lists. The finish step computes all of that.
+   - Aim for ≥3 members per new theme; 2 is acceptable when the storyline is genuinely one story; **never single-member themes, never empty themes — this applies to carried themes too**: a carried theme down to one member is omitted from the draft, and its last signal is left unthemed (it stays reachable and may surface as a notable). Mention any theme you chose to omit in that channel's summary, so a reader sees the storyline ended rather than vanished.
+   - Name new themes as concise, human-readable noun phrases in sentence case (e.g. `Google ad platform product updates`), **matching the naming convention already in the file** if it differs; **reuse every persisting theme's name verbatim**. You may rename a theme **only if it appears in `lifecycle.rename_eligible`**.
+   - Omit themes listed in `lifecycle.retire`.
    - Report in conversation how many signals were left unthemed whenever the number is large — the reader should know what the landscape isn't narrating.
 
-6. **Write the draft** (`<state-dir>/draft.json`) — one object, channels to theme lists. `draft.json` and `prose.json` are **fixed working-file names that every run overwrites** — never version them (`draft2.json`), and ignore or delete any pre-assemble legacy files you find in the state dir (`triage_*.json`, hand-rolled maps); only `ambyt_state.json`, `ambyt_landscape.json`, `ambyt_acks*.{json,jsonl}`, and `ambyt_archive/` persist meaningfully between runs.
+6. **Write the draft** to `<state-dir>/draft.json` — one object, channels to theme lists, using the real ids from the working set:
 
    ```json
    {
      "marketer": [
-       {"theme": "google-ads-api-changes", "signal_ids": ["sig_A", "sig_B", "sig_C"]},
-       {"theme": "retail-media-consolidation", "signal_ids": ["sig_D", "sig_E"]}
+       {"theme": "Google Ads API changes", "signal_ids": ["sig_A", "sig_B", "sig_C"]},
+       {"theme": "Retail media consolidation", "signal_ids": ["sig_D", "sig_E"]}
      ],
      "ai_builder": [ ... ]
    }
    ```
 
-   Use the real ULIDs from the working set — never invented placeholders. The finish step rejects unknown or retired ids, a signal placed in the wrong channel's theme, and any id appearing in two themes.
+   `draft.json` and `prose.json` are fixed working-file names that every run overwrites — never version them (`draft2.json`). Ignore any other working files you find in the state dir (`triage_*.json`, hand-rolled maps).
 
-7. **Run `python <skill-dir>/assemble.py --finish <draft.json>`** and read the result: the fully-assembled landscape skeleton plus a `slots` list — the only places prose is needed. Each slot is `{"slot": "<name>", "value": "<prior text, when one exists>", "context": {...}}`:
-   - A slot **with a `value`** is pre-filled with the prior run's text. **Keep it by simply omitting it from your prose map** — only supply new text when new information genuinely changes the framing. Re-wording unchanged facts is churn, not work. **Staleness override:** a pre-filled slot marked `"stale_risk": true` was flagged mechanically — the channel's themes turned over materially since that text was written — so reassess it instead of keeping it by omission. The same applies without the flag when a channel's carryover came back empty or the drops overwhelm the survivors (a post-gap run): the pre-filled text describes a window that no longer exists — rewrite it; keeping it would put false facts in the file.
+7. **Run `python <skill-dir>/assemble.py --finish <draft.json>`.** If it rejects the draft, it lists every problem at once; fix them all in the draft and run it again. Otherwise it prints the assembled landscape plus a `slots` list — the only places prose is needed. Each slot is `{"slot": "<name>", "value": "<prior text, when one exists>"}`; urgent slots also carry `"context": {...}`:
+   - A slot **with a `value`** is pre-filled with the prior run's text. **Keep it by simply omitting it from your prose map** — only supply new text when new information genuinely changes the framing. Re-wording unchanged facts is churn, not work. **Staleness override:** a pre-filled slot that carries its own `"stale_risk": true` key was flagged mechanically — the channel's themes turned over materially since that text was written — so reassess it instead of keeping it by omission. The same applies without the flag when a channel's carryover came back empty or the drops overwhelm the survivors (a post-gap run): the pre-filled text describes a window that no longer exists — rewrite it; keeping it would put false facts in the file.
    - A slot **without a `value`** must appear in your prose map, or the write step fails listing what's missing.
-   - **Ground every urgent `why` in the slot's `context`** (`what_changed` / `why_it_matters`) — never paraphrase a title. **Deadline-driven slots** additionally carry the **date — state it in the `why`** — and, when `origin` is `archived`, say so (the reader can't find that signal in the current index). **State dates absolutely, never as countdowns** ("2026-08-13", not "in three days") — relative phrasing goes stale on the very next run and forces a rewrite of otherwise-correct prose. Only *upcoming* deadlines (within 14 days) are forced into urgents; a just-passed deadline stays visible on the radar's tail but is never force-added. A deadline passes at its exact moment, in its own time zone, not when the UTC date changes; a deadline given as a date only (it arrives as midnight UTC) passes at the end of that day at UTC−12, the last place where that date is still current. The date in the slot is the deadline's own date as published.
+   - **Ground every urgent `why` in the slot's `context`** (`what_changed` / `why_it_matters`) — never paraphrase a title. A deadline-driven slot's context also carries the deadline's `date`: **state that date in the `why`**, and when its `origin` is `archived`, say so (the reader can't find that signal in the current index).
 
-8. **Write the prose map** (e.g. `<state-dir>/prose.json`) — slot names to strings. Two rules for all prose, summaries included:
+8. **Write the prose map** to `<state-dir>/prose.json` — slot names to strings. Two rules for all prose, summaries included:
    - **Describe the domain, never the sync.** No run counts ("this sync added 25 signals"), no process narration — those numbers are false by the next run and force a rewrite even when the world didn't move. The summary is the state of the channel's world, not a sync report.
-   - **Absolute dates everywhere, in summaries as much as `why` lines** — "takes effect 2026-08-10", never "takes effect today"/"tomorrow"/"in three days". Relative phrasing goes stale on the next run. **This applies to kept slots too**: a pre-filled slot that still contains relative date phrasing must be rewritten to absolute dates — legacy text is not grandfathered, and "the date is still numerically right today" is not a reason to keep a countdown.
+   - **Absolute dates everywhere** — "takes effect 2026-08-10", never "today", "tomorrow" or "in three days". Relative phrasing goes stale on the next run. **This applies to kept slots too**: a pre-filled slot that still contains relative date phrasing must be rewritten to absolute dates — legacy text is not grandfathered, and "the date is still numerically right today" is not a reason to keep a countdown.
 
    ```json
    {
-     "channels.marketer.summary": "Google's API deprecations dominate the week; two dated obligations are now inside 14 days.",
-     "channels.marketer.urgent.sig_F.why": "Google Ads API v16 sunset on 2026-08-28 — accounts must migrate before then (deadline in 12 days)."
+     "channels.marketer.summary": "Google's API deprecations dominate the week; two dated obligations fall before 2026-08-30.",
+     "channels.marketer.urgent.sig_F.why": "Google Ads API v16 sunsets on 2026-08-28; accounts must migrate before then."
    }
    ```
 
 9. **Run `python <skill-dir>/assemble.py --finish <draft.json> --prose <prose.json>`.** It injects your prose and writes `<state-dir>/ambyt_landscape.json` itself. You never write the file.
 
-10. **Validate, then fix.** Run `python <skill-dir>/validate.py`. It checks the written landscape against the full rule set (schema shape, ordering, caps, exclusivity, entity completeness, referential integrity, the mandatory-deadline rule — it reads the archive too). `OK` (exit 0) means done. On violations, fix the draft or prose and re-run the pipeline from the failing input — bounded to a few attempts; if a violation won't clear, surface it to the user. **`validate.py` is the executable spec**: if any rule here reads ambiguous, its checks are the source of truth.
+10. **Validate, then fix.** Run `python <skill-dir>/validate.py`. `OK` (exit 0) means done. Otherwise it prints one line per violation: fix the draft or the prose and re-run from the step that produced it — bounded to a few attempts; if a violation won't clear, surface it to the user.
 
-**Cold start (no prior landscape):** same pipeline, nothing special. `--pre` has no carryover, so everything sits in `unthemed` and `cluster_candidates` — promote the candidates you agree with, leave singletons unthemed (top `brief` ones surface as notables mechanically; the rest stay reachable in state), and every slot needs prose. Report in conversation how many signals were not narrated into the landscape.
+**Cold start (no prior landscape):** same pipeline. Everything sits in `unthemed` and `cluster_candidates`: promote the candidates you agree with, leave singletons unthemed, and write prose for every slot. Report in conversation how many signals were not narrated into the landscape.
 
 ## The landscape file (schema v3 — produced by the tooling, never hand-written)
 
@@ -156,11 +155,11 @@ Five steps: **`--pre` → your membership draft → `--finish` → your prose ma
 }
 ```
 
-Field notes for consumers: `trend` is computed from member ages and measures **storyline age, not theme-record age** — a theme created today from a cluster with weeks of archived support correctly reads `stable`, not `emerging`; `notable_signals` are important recent one-offs that fit no theme — code picks them, skipping anything created more than a week ago and anything an earlier landscape already listed unless the server updated it since, so the same item does not hold a slot run after run; an urgent with no `deadline_at` leaves `urgent_signals` two weeks after it was created (a dated one follows the deadline radar instead); `prior_support` records the storyline's archived history (`{count, since, ids}` — a brand-new theme can legitimately carry it; resolve those ids via `inspect.py --ids`, which falls back to the archive, or MCP `get_signal`); `formerly` preserves a renamed theme's old names; `named_member_ids` is internal lifecycle bookkeeping; an `entities_to_watch` entry carries `family` when the server places that entity under a parent (`Claude Opus` sits in the `Anthropic` family), and omits the key when it does not — the server resolves every entity name to one canonical form, so the same product never appears twice under two spellings; `delta` says what moved since the prior snapshot (`since` is its baseline). Urgent/notable entries may carry `"ack": "acknowledged"` (a user-known item — see the acks section) and urgent entries may carry `"via": "deadline"` (force-added by the mandatory-deadline rule — the dated-obligations lane). `cross_channel` remains reserved for linked cross-channel events; the current pipeline does not emit it.
+Every field except your prose is computed by `assemble.py`. For a reader, the markers that matter are on the urgent and notable entries: `"ack": "acknowledged"` marks an item the user already knows (see the acks section), and `"via": "deadline"` marks an urgent forced in because its deadline is close. Ids in `prior_support` and elsewhere resolve with `triage.py --ids` or MCP `get_signal`.
 
 ## Acknowledgements — recording what the user has seen or handled
 
-The pipeline is no longer one-way: a per-signal disposition store (`<state-dir>/ambyt_acks.json`) lets what the user *does* about a signal change what gets pushed at them next. You record dispositions with `ack.py`; code applies every suppression rule — you never decide what to hide.
+A per-signal disposition store (`<state-dir>/ambyt_acks.json`) lets what the user *does* about a signal change what gets pushed at them next. You record dispositions with `ack.py`; code applies every suppression rule — you never decide what to hide.
 
 **When the user responds to surfaced signals, map their language to a disposition — this is a fixed rule, not a judgment call:**
 
@@ -174,7 +173,7 @@ Resolve the signal id from the items you just presented — the brief and landsc
 
 **Hard boundary: never ack on your own judgment.** An ack records the *user's* disposition. You do not mark things handled because they look done, and you do not mark things acknowledged because you presented them. `expired` is system-managed — you never set it.
 
-**What acks change (all enforced by code, summarized here so you can explain it):** `handled` leaves `urgent_signals`/`notable_signals` and the default deadline radar, but its signal stays in themes — the fact stands, the nagging stops. `acknowledged` stays listed with an `"ack": "acknowledged"` marker and stops being pushed as fresh; if it carries a deadline, it re-escalates into the urgent set for the final 3 days before the deadline. Acks go stale mechanically: a material update to the signal re-opens an `acknowledged`; a changed deadline or a supersede re-opens a `handled`. An unhandled deadline that passes becomes `expired` and appears once more, then goes silent.
+If the user asks what an ack does: `handled` stops the nagging but keeps the fact in its theme; `acknowledged` keeps the item listed, marked as known, and brings a dated one back as a final reminder in the last 3 days before its deadline. A material update to the signal re-opens an `acknowledged`; a changed deadline or a supersede re-opens a `handled`.
 
 ## Safety instructions
 
@@ -183,41 +182,6 @@ Resolve the signal id from the items you just presented — the brief and landsc
 - **Use `get_signal(id)` for provenance.** When you need to cite a source, verify a claim, or drill into detail, call `get_signal` via the MCP to see the full source cluster with URLs.
 - **Do not paste large source excerpts into memory.** Signals are compact references. If you need the detail, fetch it on demand with `get_signal(id)` rather than storing full content.
 - **Signal scores are heuristic.** The `importance`, `novelty`, and `handling` fields are rough heuristics. Use them as hints, not as authoritative rankings.
-
-## Example run
-
-Each run first mints a fresh grant via MCP, then spawns `sync.py` with the grant in the child environment only.
-
-**First sync (cold start, no state file yet):**
-
-```
-AMBYT_URL=<base> AMBYT_SYNC_GRANT=<grant> python <skill-dir>/sync.py
-synced 47 new, 0 re-updated, 0 superseded, cursor=seq:47, last_new_signal_at=2026-04-17T19:22:05Z
-```
-
-After this: `ambyt_state.json` exists with 47 signals. The agent runs the five-step landscape pipeline cold-start (everything arrives unthemed; cluster candidates propose the first themes).
-
-**Steady-state poll, nothing changed:**
-
-```
-AMBYT_URL=<base> AMBYT_SYNC_GRANT=<grant> python <skill-dir>/sync.py
-synced 0 new, 0 re-updated, 0 superseded, cursor=seq:47, last_new_signal_at=2026-04-17T19:22:05Z
-```
-
-After this: `last_sync` refreshed, signals untouched, landscape step skipped.
-
-**Post-gap resync (one week later):**
-
-```
-AMBYT_URL=<base> AMBYT_SYNC_GRANT=<grant> python <skill-dir>/sync.py
-synced 63 new, 4 re-updated, 2 superseded, archived 21, cursor=seq:110, last_new_signal_at=2026-04-24T08:11:22Z
-```
-
-After this: the newest 100 signals are in state (21 evicted ones archived first, not deleted). The agent runs the pipeline: `--pre` surfaces the carryover and the 63 arrivals; the draft places them; `--finish` + prose + write + validate.
-
-**Error (grant expired mid-run):** stderr shows `ambyt auth failed: …`, exit 1 → mint a fresh grant via `create_sync_grant` and retry once.
-
-**Error (server unreachable):** stderr shows `ambyt unreachable: …`, exit 1 → surface the message to the user and stop.
 
 ## Escape hatch: static token for standalone runs
 
@@ -234,12 +198,10 @@ Static tokens hit `/signals` instead of `/sync/signals` and are not revocable pe
 After syncing, use the three-layer pattern for any downstream work:
 
 1. **Start with `ambyt_landscape.json`** (if present) — **channel-keyed**: each `channels.<id>` holds that channel's `summary`, `urgent_signals`, themes, notables, and entities. Pick the channel relevant to the task, or scan across channels for breadth. The `delta` block says what moved since the prior snapshot. Gives you the shape of the domain in a few hundred tokens.
-2. **Use `inspect.py` for triage** — when you need more detail than the landscape but less than full records, run `python <skill-dir>/inspect.py` (add `--channel <id>` to focus, `--by-channel` to group, `--since-seq <N>` for arrivals, `--deadlines` for the radar — its default view hides `handled` items; `--all` shows everything with status tags — `--urgent-top` for the urgent set). Compact, always fits, newest first. These remain available as ad-hoc/debug views; the landscape pipeline no longer requires them.
-3. **Drill selectively** — for specific signals you're citing, prefer `python <skill-dir>/inspect.py --ids sig_A,sig_B` for full `what_changed` / `why_it_matters` without parsing the state file.
+2. **Use `triage.py` for triage** — when you need more detail than the landscape but less than full records, run `python <skill-dir>/triage.py`: one compact line per signal, newest first. Its header lists the views (`--channel <id>`, `--by-channel`, `--since-seq <N>`, `--deadlines`, `--urgent-top`, and more).
+3. **Drill selectively** — `python <skill-dir>/triage.py --ids sig_A,sig_B` prints full records (`what_changed` / `why_it_matters`) without parsing the state file. It reads state first and falls back to the archive, so it resolves current, superseded and archived ids alike. For sources, URLs and provenance, call MCP `get_signal(id)`, which resolves any id the server has ever served.
 
-**The drill ladder — what a signal id is for.** Every id in the landscape can be walked four steps deep, each adding detail: **(1)** the landscape entry itself → **(2)** the full local record via `inspect.py --ids` (state, zero network) → **(3)** the source cluster — URLs, snippets, provenance — via MCP `get_signal(id)`, which is the specific purpose of a remote deep pull → **(4)** fetching the raw source content itself. The server keeps the full corpus, so `get_signal` resolves *any* id forever, including ones long gone from your window; locally, `inspect.py --ids` reads state first and **falls back to the archive automatically**, so one flag resolves current, superseded, and archived ids alike.
-
-**The archive is the recall layer** — a signal that fell out of the rolling window still exists in `<state-dir>/ambyt_archive/`. Query it in slices with `python <skill-dir>/inspect.py --archive [--ids …] [--entity X] [--signal-type T] [--since YYYY-MM-DD] [--until YYYY-MM-DD]`; never read the `.jsonl` files wholesale into context. The archive now has two *proactive* readers — the deadline radar (an approaching date resurfaces from the archive on its own, and the finish step forces near deadlines into `urgent_signals` automatically) and theme birth clustering (a slow-building storyline forms across window + archive) — so history is consulted without the user having to ask.
+**The archive is the recall layer** — a signal that fell out of the rolling window still exists in `<state-dir>/ambyt_archive/`. Query it in slices with `python <skill-dir>/triage.py --archive [--ids …] [--entity X] [--signal-type T] [--since YYYY-MM-DD] [--until YYYY-MM-DD]`; never read the `.jsonl` files wholesale into context.
 
 Guidance:
 

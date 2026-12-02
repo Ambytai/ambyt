@@ -16,11 +16,11 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from inspect import _load_archive, _parse_deadline_instant, deadline_remaining
+from triage import _load_archive, _parse_deadline_instant, deadline_remaining
 from params import ACK_EXPIRED_PRUNE_DAYS
 
 
-# Keep this expression exactly aligned with sync.py / inspect.py / assemble.py.
+# Keep this expression exactly aligned with sync.py / triage.py / assemble.py.
 STATE_DIR = Path(os.environ.get("AMBYT_STATE_DIR") or (Path.home() / ".ambyt")).expanduser()
 STATE_PATH = STATE_DIR / "ambyt_state.json"
 ACKS_PATH = STATE_DIR / "ambyt_acks.json"
@@ -96,7 +96,7 @@ def deadline_has_passed(signal: dict, now: datetime | None = None) -> bool:
     the final reminder window and the passed-deadline tail all agree on the
     moment a deadline passes. The deadline's offset is respected; a date-only
     deadline (or one at exactly midnight UTC) passes at the end of that day at
-    UTC-12 (see `inspect._parse_deadline`).
+    UTC-12 (see `triage._parse_deadline`).
     """
     if _is_retired(signal):
         return False
@@ -229,9 +229,9 @@ def prune_expired_records(store: dict, now: datetime | None = None) -> bool:
 def load_resolution_corpus(state_signals: list[dict], store: dict) -> dict[str, dict]:
     """Build state plus archive coverage for every non-expired ack-store id.
 
-    `_load_archive` is inspect.py's established archive-by-id machinery.  It
-    walks the monthly archive as needed instead of applying the radar's fixed
-    two-month slice; state wins over an archived snapshot for duplicate IDs.
+    `_load_archive` is triage.py's established archive-by-id machinery.  It
+    walks the monthly archive as needed instead of applying the radar's
+    deadline-window bound; state wins over an archived snapshot for duplicate IDs.
     """
     by_id = {signal.get("id"): signal for signal in state_signals if isinstance(signal.get("id"), str)}
     wanted = {
@@ -251,7 +251,7 @@ def bounded_corpus(state_signals: list[dict], archive_signals: list[dict] | None
     """Merge state over archive coverage, keyed by id — state always wins.
 
     The archive half is whatever the caller already read for the deadline radar
-    (current + prior month). Passing it keeps the `open`-expiry sweep bounded to
+    (archived snapshots whose deadline is in the radar window). Passing it keeps the `open`-expiry sweep bounded to
     signals a run legitimately looks at, instead of backfilling the whole
     archive's history of long-dead deadlines.
     """

@@ -14,6 +14,52 @@ The pure computation functions at the top are individually unit-tested.
 The finish step also applies the ack rules, in a fixed order: suppress
 `handled`/`expired` from the action surfaces, then sort, then cap. Theme
 membership is never filtered by ack state.
+
+--gate evidence keys, any one of which makes `stale` true:
+  pending_ack_transitions  ack states the clock has changed (an expiry, say)
+  newly_mandatory_urgents  deadlines that entered the mandatory band
+  final_nag_due            acknowledged deadlines entering the final reminder
+  unshown_expired_tail     expired deadlines not yet shown once
+  aged_out_urgents         undated urgents past URGENT_MAX_AGE_DAYS
+  lapsed_deadline_urgents  deadline urgents the rule no longer forces
+
+--pre keys, per channel:
+  carryover.themes         prior themes with surviving `signal_ids` (draftable)
+                           and readable `members`; `named_member_ids` is
+                           rename bookkeeping, not for drafting
+  carryover.drops          prior ids no longer usable: `trimmed` or `superseded`
+  retirements_to_review    themes retiring for inactivity
+  new_signals / updated_signals  this run's arrivals, split by first-seen
+  unthemed                 in-window signals in no carried theme
+  cluster_candidates       proposed themes (window + recent archive); only
+                           `in_window_member_ids` are draftable; `resembles`
+                           is an entity-overlap pointer to a prior theme
+  urgent_candidates / deadline_hits  computed inputs to the urgent list
+  lifecycle                per-theme trend, plus fading / retire /
+                           rename_eligible name lists
+  delta_precompute         movement inputs
+Every signal entry carries `created_at` (from its ULID), the clock for the
+14-day retire rule; carried theme members carry only id and title.
+
+Landscape fields (schema v3), all computed here except summary and why:
+  trend              storyline age, not theme-record age: computed from member
+                     ages including `prior_support`, so a theme born today from
+                     weeks of archived history reads `stable`
+  prior_support      the storyline's archived history, `{count, since, ids}`
+  formerly           a renamed theme's earlier names
+  named_member_ids   the member set at the last naming; rename bookkeeping
+  notable_signals    recent `brief` one-offs in no theme, NOTABLE_CAP at most;
+                     skips signals older than NOTABLE_MAX_AGE_DAYS and ones an
+                     earlier landscape listed unless the server updated them
+  urgent_signals     ordinary urgents (capped, aged out after
+                     URGENT_MAX_AGE_DAYS when undated) plus every deadline in
+                     the mandatory band, tagged `"via": "deadline"`; `ack` is
+                     present only as "acknowledged"
+  entities_to_watch  entities in 2+ of the channel's signals that are not a
+                     theme subject; `family` names the server's parent entity
+                     when there is one
+  delta              what moved since the prior snapshot (`since`)
+  cross_channel      reserved; not emitted
 """
 
 from __future__ import annotations
@@ -32,10 +78,9 @@ from ack import (
     pending_transitions,
     persist_effective_transitions,
 )
-from inspect import (
+from triage import (
     _deadline_radar,
-    _load_archive,
-    _recent_archive_months,
+    _load_deadline_archive,
     entities_to_watch,
     ulid_created_at,
     urgent_aged_out,
@@ -497,12 +542,12 @@ def delta_precompute(
 
 
 def urgent_candidates(state_signals: list[dict], now: datetime | None = None) -> dict[str, list[dict]]:
-    """Reuse inspect.py's active urgent selection for assemble's working set."""
+    """Reuse triage.py's active urgent selection for assemble's working set."""
     return urgent_top(state_signals, now=now)
 
 
 def deadline_hits(state_signals: list[dict], archive_signals: list[dict], now: datetime) -> list[dict]:
-    """Reuse inspect.py's deadline radar, including state-over-archive de-duplication."""
+    """Reuse triage.py's deadline radar, including state-over-archive de-duplication."""
     return _deadline_radar(state_signals, archive_signals, now, RADAR_HORIZON_DAYS)
 
 
@@ -514,10 +559,11 @@ def deadline_archive(now: datetime) -> list[dict]:
     for deadlines. A signal created 30 days ago, evicted today, and due in two
     days is a live obligation, and bounding by creation age hid it from the
     mandatory-urgent rule and from its own once-only expiry tail — while
-    `inspect.py --deadlines` showed it. This restores the radar's own bound
-    (current + prior month's files), so the two agree.
+    `triage.py --deadlines` showed it. This uses the radar's own loader, which
+    picks archive files by deadline rather than by the month a signal was
+    archived, so the two agree.
     """
-    archived, _skipped = _load_archive(only_months=_recent_archive_months(now))
+    archived, _skipped = _load_deadline_archive(now, RADAR_HORIZON_DAYS)
     return archived
 
 
@@ -529,6 +575,10 @@ def mandatory_deadline_records(radar: list[dict], ack_statuses: dict[str, str]) 
     """
     selected: list[dict] = []
     for record in radar:
+        # A record with no channel has no section to be forced into; leaving
+        # it out here keeps finish, gate and validate in agreement.
+        if not isinstance(record["signal"].get("channel"), str):
+            continue
         status = ack_statuses.get(record["signal"].get("id"), "open")
         # Forward band only: a just-passed deadline (the radar's tail) is
         # awareness, not a mandatory urgent — the design's rule is "upcoming
@@ -1117,7 +1167,21 @@ def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
 
     newly_mandatory: list[str] = []
     final_nag_due: list[str] = []
-    for record in mandatory_deadline_records(radar, statuses):
+    mandatory_now = mandatory_deadline_records(radar, statuses)
+    # A deadline the rule forced in earlier and no longer forces (passed,
+    # handled, expired, or no longer in the archive's deadline window) must
+    # leave the landscape on a quiet poll too, even when no ack transition is
+    # pending — for instance after a gap of more than the radar's tail.
+    still_forced = {str(record["signal"].get("id")) for record in mandatory_now}
+    lapsed = sorted({
+        str(item.get("id"))
+        for section in channels.values()
+        if isinstance(section, dict)
+        for item in section.get("urgent_signals") or []
+        if isinstance(item, dict) and item.get("via") == "deadline"
+        and str(item.get("id")) not in still_forced
+    })
+    for record in mandatory_now:
         sid = str(record["signal"].get("id"))
         if sid in listed_urgent:
             continue
@@ -1161,10 +1225,11 @@ def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
         "final_nag_due": sorted(set(final_nag_due)),
         "unshown_expired_tail": unshown_tail,
         "aged_out_urgents": aged_out,
+        "lapsed_deadline_urgents": lapsed,
     }
     result["stale"] = bool(
         pending or result["newly_mandatory_urgents"] or result["final_nag_due"] or unshown_tail
-        or aged_out
+        or aged_out or lapsed
     )
     return result
 

@@ -4,18 +4,21 @@ the skill's determinism rules.
 
 Reads the written artifact (`ambyt_landscape.json`) AND ground truth
 (`ambyt_state.json`) from the shared state directory (AMBYT_STATE_DIR,
-default ~/.ambyt/), then checks every
-rule from SKILL.md step 8/9 mechanically — so the agent doesn't rely on
-remembering to apply them by hand. The v2 landscape is channel-keyed; every
-per-channel rule runs within each `channels.<id>` section.
+default ~/.ambyt/), then checks every landscape rule mechanically, so the
+agent doesn't rely on remembering to apply them by hand. SKILL.md points here
+as the executable spec. The landscape is channel-keyed; every per-channel rule
+runs within each `channels.<id>` section.
 
 Checks:
-  * shape — version == 2; `channels` is a non-empty object; each channel has
-    summary / urgent_signals / active_themes / entities_to_watch.
+  * shape — version is 2 or 3; `channels` is an object (empty is legal); each
+    channel has summary / urgent_signals / active_themes / entities_to_watch,
+    plus notable_signals in v3.
   * referential integrity — every id / signal_id referenced exists in state,
     the referenced signal's `channel` matches the section key, and it is not a
     retired (`status="superseded"`) signal (retired signals are dropped, not
-    referenced).
+    referenced). The one exception: a v3 urgent forced in by the
+    mandatory-deadline rule may name an archived signal; only those ids are
+    looked up in the archive.
   * theme exclusivity — each signal_id appears in ≤1 active_themes entry per
     channel.
   * active_themes order — matches the composite sort key (max importance desc,
@@ -24,8 +27,13 @@ Checks:
     verbatim from `entity_tags`, and is not a theme subject (by title or
     member-tag dominance); listed signal_ids actually carry the entity; and
     the set is complete: every qualifying entity is listed.
-  * urgent_signals — ≤5 per channel; sorted importance desc / updated_seq desc;
-    every referenced signal is handling=urgent in state.
+  * urgent_signals — at most 5 ordinary entries per channel (deadline-forced
+    entries do not count toward the cap); sorted importance desc / updated_seq
+    desc; every referenced signal is handling=urgent, except one forced in by
+    the mandatory-deadline rule; no undated urgent older than the age limit.
+  * mandatory deadlines (v3) — every deadline inside the mandatory band, found
+    with the radar's own loader, is listed in its channel's urgent_signals.
+  * notable_signals (v3) — brief-only, and never also an urgent.
   * ack state (v3) — a `handled` or `expired` signal must not appear in
     urgent_signals / notable_signals; the optional `ack` value is allowlisted
     per surface, and the `via` deadline-lane marker only on urgent_signals.
@@ -53,8 +61,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ack import effective_statuses, load_ack_store
-from inspect import _load_archive as _load_archive_records, _parse_deadline_instant, _recent_archive_months, deadline_remaining, entities_to_watch, urgent_aged_out
-from params import MANDATORY_URGENT_DAYS, URGENT_CAP, URGENT_MAX_AGE_DAYS
+from assemble import mandatory_deadline_records
+from triage import _deadline_radar, _load_archive, _load_deadline_archive, _parse_deadline_instant, deadline_remaining, entities_to_watch, urgent_aged_out
+from params import MANDATORY_URGENT_DAYS, RADAR_HORIZON_DAYS, URGENT_CAP, URGENT_MAX_AGE_DAYS
 
 # Per-surface allowlists for the v3 optional annotation fields. `acknowledged`
 # is the only ack value that ever reaches a written surface: `open` carries no
@@ -66,12 +75,11 @@ ALLOWED_VIA = {"deadline"}
 SUPPRESSED_ACK = {"handled", "expired"}
 
 # Both files live in the shared state directory (AMBYT_STATE_DIR, else
-# ~/.ambyt), the same one sync.py/inspect.py resolve — so the validator lints
+# ~/.ambyt), the same one sync.py/triage.py resolve — so the validator lints
 # the landscape the skill actually wrote, regardless of cwd.
 STATE_DIR = Path(os.environ.get("AMBYT_STATE_DIR") or (Path.home() / ".ambyt")).expanduser()
 STATE_PATH = STATE_DIR / "ambyt_state.json"
 LANDSCAPE_PATH = STATE_DIR / "ambyt_landscape.json"
-ARCHIVE_DIR = STATE_DIR / "ambyt_archive"
 AS_OF_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
@@ -116,24 +124,31 @@ def _theme_key(signal_ids: list[str], by_id: dict[str, dict]) -> tuple[float, in
     return (max_imp, len(signal_ids), max_seq)
 
 
-def _load_archive() -> dict[str, dict]:
-    """Load all archived records for the v3 mandatory-deadline exception."""
-    if not ARCHIVE_DIR.is_dir():
-        return {}
-    found: dict[str, dict] = {}
-    for path in ARCHIVE_DIR.glob("*.jsonl"):
-        try:
-            lines = path.read_text().splitlines()
-        except OSError:
+def _archived_urgents(landscape: dict, by_id: dict[str, dict], radar_archive: list[dict]) -> dict[str, dict]:
+    """The archived records behind urgent entries that are not in state.
+
+    Only the urgent list may name an archived signal, and only through the
+    mandatory-deadline rule, so the radar's own archive records (already loaded,
+    chosen by deadline) cover every case the finish step produces. For an
+    urgent id found in neither state nor the radar, the whole archive is read,
+    and the checks below judge the record found there as before. Both
+    paths use triage.py's loader rules: the newest `archived_at` wins, and on a
+    tie the later line does.
+    """
+    wanted: set[str] = set()
+    for section in (landscape.get("channels") or {}).values():
+        if not isinstance(section, dict):
             continue
-        for line in lines:
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            sid = item.get("id")
-            if sid and (sid not in found or item.get("archived_at", "") > found[sid].get("archived_at", "")):
-                found[sid] = item
+        for item in section.get("urgent_signals") or []:
+            sid = item.get("id") if isinstance(item, dict) else None
+            if isinstance(sid, str) and sid not in by_id:
+                wanted.add(sid)
+    if not wanted:
+        return {}
+    found = {s["id"]: s for s in radar_archive if s.get("id") in wanted}
+    if wanted - set(found):
+        archived, _skipped = _load_archive()
+        found.update({s["id"]: s for s in archived if s.get("id") in wanted - set(found)})
     return found
 
 
@@ -176,22 +191,44 @@ def validate(landscape: dict, state: dict) -> list[str]:
     # those are different days, and the validator would reject a file that was
     # correct when it was written.
     anchor = _parse_as_of(as_of)
-    archive_by_id = _load_archive() if version == 3 else {}
     # The written surfaces must already reflect suppression, so the validator
     # resolves ack state the same way the finish step did — one shared helper,
     # read-only. A missing or unreadable store simply means "no acks".
     ack_statuses: dict[str, str] = {}
+    radar_archive: list[dict] = []
     if version == 3:
+        # The same loader the finish step and `triage.py --deadlines` use —
+        # archive files chosen by deadline, not by archive month — so producer
+        # and validator cannot disagree about what has expired or is due.
+        radar_archive, _skipped = _load_deadline_archive(anchor, RADAR_HORIZON_DAYS)
         try:
-            # The same bounded archive coverage the finish step resolved
-            # against — current + prior month, never the whole archive — so
-            # producer and validator cannot disagree about what has expired.
-            radar_archive, _skipped = _load_archive_records(only_months=_recent_archive_months(anchor))
             ack_statuses = effective_statuses(load_ack_store(STATE_DIR), signals, anchor, radar_archive)
         except ValueError:
             ack_statuses = {}
+    archive_by_id = _archived_urgents(landscape, by_id, radar_archive) if version == 3 else {}
     for cid, section in channels.items():
         v.extend(_validate_channel(cid, section, by_id, archive_by_id, version == 3, ack_statuses, anchor))
+
+    # --- mandatory deadlines (v3): every one the finish step must force in ---
+    # The finish step forces each upcoming deadline in the mandatory band into
+    # its channel's urgent_signals. Re-derive that set from the same radar and
+    # the same loader, so a deadline cannot drop out of the landscape silently.
+    if version == 3:
+        radar = _deadline_radar(signals, radar_archive, anchor, RADAR_HORIZON_DAYS)
+        for record in mandatory_deadline_records(radar, ack_statuses):
+            sid = record["signal"].get("id")
+            cid = record["signal"].get("channel")
+            section = channels.get(cid)
+            listed = {
+                item.get("id") for item in (section.get("urgent_signals") or [])
+                if isinstance(item, dict)
+            } if isinstance(section, dict) else set()
+            if sid not in listed:
+                v.append(
+                    f"[{cid}] urgent_signals is missing {sid!r}, a deadline due "
+                    f"{record['deadline_date'].isoformat()} inside the mandatory band "
+                    f"({MANDATORY_URGENT_DAYS} days); the finish step must list it"
+                )
 
     if version == 3 and "delta" in landscape:
         delta = landscape["delta"]
@@ -282,7 +319,7 @@ def _validate_channel(
 
     # --- entities_to_watch ---
     # This shared helper owns both title and member-tag subject exclusions.
-    # Calling it here keeps validation identical to assemble and inspect.
+    # Calling it here keeps validation identical to assemble and triage.
     expected_entities = {
         entry["entity"]: entry for entry in entities_to_watch(chan_signals, themes)
     }
@@ -310,7 +347,7 @@ def _validate_channel(
                     "entities_to_watch excludes theme subjects"
                 )
 
-    # --- entities_to_watch: completeness — use inspect.py's shared
+    # --- entities_to_watch: completeness — use triage.py's shared
     # helper so title and member-tag subject exclusions cannot drift.
     listed_entities = {e.get("entity", "") for e in section.get("entities_to_watch") or []}
     for ent, expected in expected_entities.items():
