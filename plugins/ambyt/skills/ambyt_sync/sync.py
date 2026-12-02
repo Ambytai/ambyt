@@ -21,6 +21,12 @@ Credentials (escape hatch, standalone invocation with a static token):
 Manual/debug flags (last resort — argv can leak via ps/history):
     --url, --grant, --token
 
+Version (released copies only):
+    version.txt next to this script holds the release version; the release
+    writes it. Each request sends it in the X-Client-Version header, so the
+    operator can see which versions are in use. A copy without the file (a
+    development checkout) sends no version.
+
 When a grant is supplied the script hits /sync/signals; when a static token
 is supplied it hits /signals. If both are supplied, grant mode wins and a
 warning goes to stderr.
@@ -31,7 +37,14 @@ State files (written in AMBYT_STATE_DIR):
                                      one JSON line each (full signal record
                                      plus an added archived_at), appended
                                      monthly — never rewritten. Read this back
-                                     with inspect.py --archive.
+                                     with triage.py --archive.
+    ambyt_archive/deadlines.json  Index of the archived signals that carry a
+                                     deadline, and which monthly file holds
+                                     each one, so the deadline radar reads the
+                                     right files whatever month archived them.
+                                     Rewritten after each append; rebuilt from
+                                     the monthly files when missing or out of
+                                     date. Never the source of truth.
 
 Output:
     stdout: one line, e.g.
@@ -51,6 +64,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -59,12 +73,13 @@ from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from triage import load_deadline_index, update_deadline_index
 from params import CHANNEL_FLOOR, FLOOR_LIVENESS_DAYS, WINDOW_SIZE
 
 # State lives in a stable directory, not the cwd, so a scheduled run launched
 # from an arbitrary/ephemeral working dir still finds prior state (otherwise it
 # cold-starts every run — re-syncing the whole window and defeating diff mode).
-# inspect.py and validate.py resolve the same directory the same way.
+# triage.py and validate.py resolve the same directory the same way.
 STATE_DIR = Path(os.environ.get("AMBYT_STATE_DIR") or (Path.home() / ".ambyt")).expanduser()
 STATE_PATH = STATE_DIR / "ambyt_state.json"
 BACKUP_PATH = STATE_DIR / "ambyt_state.json.bak"
@@ -78,6 +93,11 @@ TIMEOUT_SECONDS = 30
 # was already delivered once. The margin absorbs an ingest run that was
 # still writing while that sync ran. The archive check below is the main test.
 RETURN_MARGIN = timedelta(days=1)
+# The release writes its version here. The server reads exactly this header
+# name; do not change it.
+VERSION_PATH = Path(__file__).with_name("version.txt")
+VERSION_HEADER = "X-Client-Version"
+_VERSION_RE = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}")
 
 
 def _iso_now() -> str:
@@ -86,6 +106,15 @@ def _iso_now() -> str:
         .isoformat(timespec="seconds")
         .replace("+00:00", "Z")
     )
+
+
+def _installed_version() -> str | None:
+    """This copy's release version, or None for a development checkout."""
+    try:
+        text = VERSION_PATH.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):  # unreadable or not text: behave as a dev copy
+        return None
+    return text if _VERSION_RE.fullmatch(text) else None
 
 
 def _die(msg: str, code: int = 1) -> None:
@@ -122,15 +151,17 @@ def _die_network(detail: str) -> None:
 
 
 def _fetch_page(
-    base_url: str, path: str, credential: str, since: str | None
+    base_url: str, path: str, credential: str, since: str | None,
+    version: str | None = None,
 ) -> dict:
     params = {"limit": str(PAGE_LIMIT)}
     if since:
         params["since"] = since
     url = f"{base_url}{path}?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(
-        url, headers={"Authorization": f"Bearer {credential}"}
-    )
+    headers = {"Authorization": f"Bearer {credential}"}
+    if version:
+        headers[VERSION_HEADER] = version
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
             return json.loads(resp.read())
@@ -179,15 +210,39 @@ def _archive_evicted(evicted: list[dict], archived_at: str) -> None:
     """
     month = datetime.now(timezone.utc).strftime("%Y-%m")
     archive_path = ARCHIVE_DIR / f"{month}.jsonl"
+    index_before = load_deadline_index(ARCHIVE_DIR)
+    entries = []
+    written = 0
     try:
         ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
-        with archive_path.open("a") as f:
+        with archive_path.open("ab") as f:
             for s in evicted:
                 entry = dict(s)
                 entry["archived_at"] = archived_at
-                f.write(json.dumps(entry) + "\n")
+                line = (json.dumps(entry) + "\n").encode("utf-8")
+                f.write(line)
+                written += len(line)
+                entries.append(entry)
     except OSError as e:
         _die(f"could not archive evicted signals ({archive_path}): {e}")
+    _refresh_deadline_index(index_before, archive_path.name, entries, written)
+
+
+def _refresh_deadline_index(index_before: dict | None = None, file_name: str | None = None,
+                            appended: list[dict] | None = None, appended_bytes: int | None = None) -> None:
+    """Keep ambyt_archive/deadlines.json in step with the monthly files.
+
+    Called after an append, and once per run so an archive written before the
+    index existed gets one. A failure here never fails the sync: the archive
+    is already safe, and readers do not trust an index that no longer matches
+    the files — they read the whole archive instead.
+    """
+    if index_before is None and file_name is None:
+        index_before = load_deadline_index(ARCHIVE_DIR)
+    try:
+        update_deadline_index(ARCHIVE_DIR, index_before, file_name, appended, appended_bytes)
+    except Exception as e:  # never fail a sync over the index; readers fall back
+        print(f"warning: could not update the archive's deadline index: {e}", file=sys.stderr)
 
 
 def _archived_ids() -> set[str]:
@@ -360,6 +415,7 @@ def main() -> None:
         base_url = base_url[:-4].rstrip("/")
 
     state, corrupt = _load_state()
+    _refresh_deadline_index()
     signals_by_id: dict[str, dict] = {
         s["id"]: s for s in state.get("signals", []) if "id" in s
     }
@@ -367,6 +423,7 @@ def main() -> None:
     prior_last_new = state.get("last_new_signal_at")
     prior_last_sync = state.get("last_sync")
     archived: set[str] | None = None  # read lazily, only if a signal is missing from state
+    installed = _installed_version()
 
     new_count = 0
     reupdated_count = 0
@@ -376,7 +433,7 @@ def main() -> None:
     next_cursor = cursor
     pages = 0
     while True:
-        page = _fetch_page(base_url, path, credential, next_cursor)
+        page = _fetch_page(base_url, path, credential, next_cursor, installed)
         for s in page.get("signals", []):
             sid = s.get("id")
             if not sid:
