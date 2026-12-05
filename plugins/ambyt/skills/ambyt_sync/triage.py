@@ -28,10 +28,12 @@ channel, so the landscape is synthesized per channel):
                       landscape's `updated_through_seq` to see only what's new.
                       Composes with --channel / --by-channel.
     --retired-since <N>
-                      List full-state signals retired after sequence N, with
-                      their recorded successor where present. Composes with
-                      --channel so the consumer can inspect a channel's
-                      retirements and spot a wrong supersede.
+                      List signals retired after sequence N from state and the
+                      archive, with their recorded successor where present.
+                      State wins over an archived copy of the same id; archived
+                      lines end with `| archived`. Records archived before the
+                      local archive existed are not available. Composes with
+                      --channel to inspect a channel's retirements.
 
 Debug views of the landscape rules. `assemble.py` calls the same logic as
 library functions and builds every landscape field itself; nothing these
@@ -476,29 +478,39 @@ def _print_theme_key(signals: list[dict], raw_ids: str) -> None:
     )
 
 
-def _print_retired_since(all_signals: list[dict], threshold: int) -> None:
+def _print_retired_since(
+    all_signals: list[dict], threshold: int,
+    archive_signals: list[dict] | None = None, only_channel: str | None = None,
+) -> None:
     """List retired signals after threshold with their recorded successor."""
-    by_id = {s.get("id"): s for s in all_signals}
+    state_ids = {s.get("id") for s in all_signals}
+    archived = [s for s in (archive_signals or []) if s.get("id") not in state_ids]
+    archived_ids = {s.get("id") for s in archived}
+    corpus = all_signals + archived
+    by_id = {s.get("id"): s for s in corpus}
     retired = [
         s
-        for s in all_signals
+        for s in corpus
         if s.get("status", "active") != "active"
         and s.get("updated_seq", 0) > threshold
+        and (only_channel is None or s.get("channel") == only_channel)
     ]
     for s in _newest_first(retired):
         sid = s.get("id", "?")
         status = s.get("status", "?")
         channel = s.get("channel", "?")
         title = (s.get("title") or "").strip()
-        print(f"seq:{s.get('updated_seq', '?')} | {sid} | retired:{status} | {channel} | {title}")
+        suffix = " | archived" if sid in archived_ids else ""
+        print(f"seq:{s.get('updated_seq', '?')} | {sid} | retired:{status} | {channel} | {title}{suffix}")
         successor_id = s.get("superseded_by")
         if not successor_id:
             print("  superseded_by: <none recorded>")
         elif successor_id in by_id:
             successor_title = (by_id[successor_id].get("title") or "").strip()
-            print(f"  superseded_by: {successor_id} | {successor_title}")
+            suffix = " (archived)" if successor_id in archived_ids else ""
+            print(f"  superseded_by: {successor_id} | {successor_title}{suffix}")
         else:
-            print(f"  superseded_by: {successor_id} (not in local window)")
+            print(f"  superseded_by: {successor_id} (not in local window or archive)")
 
 
 def _print_landscape_survivors(all_signals: list[dict]) -> None:
@@ -1252,17 +1264,16 @@ def main() -> None:
         _print_theme_key(all_signals, str(args["theme_key"]))
         return
 
-    # --retired-since intentionally operates on the full state: retired
-    # signals are excluded from every ordinary triage/landscape view below.
+    # Retired signals are excluded from ordinary triage/landscape views below.
     if "retired_since" in args:
         try:
             threshold = int(str(args["retired_since"]))
         except ValueError:
             _die(f"--retired-since requires an integer, got {args['retired_since']!r}")
-        candidates = all_signals
-        if "channel" in args:
-            candidates = [s for s in candidates if s.get("channel") == args["channel"]]
-        _print_retired_since(candidates, threshold)
+        archived, skipped = _load_archive()
+        _print_retired_since(all_signals, threshold, archived, args.get("channel"))
+        if skipped:
+            print(f"warning: skipped {skipped} malformed archive line(s)", file=sys.stderr)
         return
 
     # The landscape itself is channel-keyed, so this reports whole-window
