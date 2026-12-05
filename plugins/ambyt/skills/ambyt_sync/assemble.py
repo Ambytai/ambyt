@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The assemble pipeline: mechanical landscape construction.
 
---gate prints a cheap JSON verdict on whether time alone has made the written
-landscape wrong (pure, stdout, writes nothing) — run it on every poll, including
+--gate prints a cheap JSON verdict on whether time or a recorded ack has made the
+written landscape wrong (pure, stdout, writes nothing) — run it on every poll, including
 the quiet ones where sync reports no new signals;
 --pre prints the LLM-facing working set (pure, stdout, writes nothing);
 --finish <draft> validates the membership draft and emits the ordered v3
@@ -17,6 +17,7 @@ membership is never filtered by ack state.
 
 --gate evidence keys, any one of which makes `stale` true:
   pending_ack_transitions  ack states the clock has changed (an expiry, say)
+  unapplied_acks           listed signals whose recorded ack the landscape does not reflect yet
   newly_mandatory_urgents  deadlines that entered the mandatory band
   final_nag_due            acknowledged deadlines entering the final reminder
   unshown_expired_tail     expired deadlines not yet shown once
@@ -1139,7 +1140,7 @@ def _apply_prose(skeleton: dict, slots: list[dict], prose: dict) -> dict:
 
 
 def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
-    """Report whether the passage of TIME alone has made the landscape wrong.
+    """Report whether time or a recorded ack has made the landscape wrong.
 
     The pipeline is driven by sync's new/updated counts, so a quiet poll stops
     before the finish step — and every ack rule that turns on a clock rather than
@@ -1147,8 +1148,9 @@ def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
     synthesized at four days out would never re-enter the urgent list when it
     reached three; a passed deadline would never expire; a once-only tail would
     never be shown or retired; an undated urgent past URGENT_MAX_AGE_DAYS would
-    never leave the list. This is the cheap mechanical check for
-    exactly those five cases. It reads state, the landscape, the ack store and
+    never leave the list. An ack recorded after the last write can also make a
+    listed signal's disposition or marker stale. This cheap mechanical check
+    reads state, the landscape, the ack store and
     the radar's archive coverage, and writes nothing.
     """
     state_signals = list(state.get("signals") or [])
@@ -1158,11 +1160,25 @@ def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
     radar = deadline_hits(state_signals, radar_archive, now)
 
     channels = (landscape or {}).get("channels") or {}
+    unapplied_acks: set[str] = set()
+    for section in channels.values():
+        if not isinstance(section, dict):
+            continue
+        for surface in ("urgent_signals", "notable_signals"):
+            for item in section.get(surface) or []:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                sid = str(item["id"])
+                status = statuses.get(sid, "open")
+                marked = item.get("ack") == "acknowledged"
+                if status in ("handled", "expired") or (status == "acknowledged") != marked:
+                    unapplied_acks.add(sid)
     listed_urgent = {
         str(item.get("id"))
         for section in channels.values()
         if isinstance(section, dict)
         for item in section.get("urgent_signals") or []
+        if isinstance(item, dict)
     }
 
     newly_mandatory: list[str] = []
@@ -1197,7 +1213,7 @@ def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
         for section in channels.values()
         if isinstance(section, dict)
         for item in section.get("urgent_signals") or []
-        if item.get("via") != "deadline"
+        if isinstance(item, dict) and item.get("via") != "deadline"
         and item.get("id") in state_by_id
         and urgent_aged_out(state_by_id[item.get("id")], now)
     })
@@ -1218,6 +1234,7 @@ def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
         "checked_at": _iso(now),
         "landscape_as_of": (landscape or {}).get("as_of"),
         "pending_ack_transitions": pending,
+        "unapplied_acks": sorted(unapplied_acks),
         "newly_mandatory_urgents": sorted(set(newly_mandatory)),
         # A subset of the line above, named separately because it is the rule
         # most likely to be wrong-looking in the field: "you noted this, and it
@@ -1228,7 +1245,7 @@ def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
         "lapsed_deadline_urgents": lapsed,
     }
     result["stale"] = bool(
-        pending or result["newly_mandatory_urgents"] or result["final_nag_due"] or unshown_tail
+        pending or unapplied_acks or result["newly_mandatory_urgents"] or result["final_nag_due"] or unshown_tail
         or aged_out or lapsed
     )
     return result

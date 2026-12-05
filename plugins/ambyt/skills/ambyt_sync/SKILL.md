@@ -1,7 +1,7 @@
 ---
 name: ambyt-sync
 description: Sync recent Ambyt signals into local state and landscape files for ambient domain awareness. Use on a schedule, when the user asks what's new, when ambyt_state.json is stale, or when the user responds to surfaced signals — done, not relevant, noted.
-last_updated: 2026-12-01  # bump on every edit — scheduled runs stamp this into their log to detect stale-skill runs
+last_updated: 2026-12-02  # bump on every edit — scheduled runs stamp this into their log to detect stale-skill runs
 ---
 
 # Ambyt Sync
@@ -74,7 +74,7 @@ The landscape build is a **mechanical pipeline with two small LLM turns**. Code 
 
    On any error it exits non-zero with the message on stderr. If the message is `ambyt auth failed: …`, the grant has most likely expired: mint a fresh one and retry once. Otherwise surface the message to the user and stop — do not try to recover in the agent loop.
 
-3. **Stop only if nothing changed — including by the passage of time.** When both the new and re-updated counts are 0, run `python <skill-dir>/assemble.py --gate` (cheap, reads only, writes nothing). It prints `"stale": false` or `"stale": true`, with the evidence. If `false`, stop: `last_sync` was refreshed and the landscape needs no update — **leave `ambyt_landscape.json` untouched, including its `as_of`**, which records when the content was synthesized, not when you last polled. If `true`, run the landscape update below even though no signals arrived — time alone changed what the landscape should say, and the run is usually trivial (keep all carried themes and all prose).
+3. **Stop only if nothing changed — including by the passage of time or by a reply the user recorded.** When both the new and re-updated counts are 0, run `python <skill-dir>/assemble.py --gate` (cheap, reads only, writes nothing). It prints `"stale": false` or `"stale": true`, with the evidence. If `false`, stop: `last_sync` was refreshed and the landscape needs no update — **leave `ambyt_landscape.json` untouched, including its `as_of`**, which records when the content was synthesized, not when you last polled. If `true`, run the landscape update below even though no signals arrived — time, or an `ack.py` disposition recorded since the last write, changed what the landscape should say, and the run is usually trivial (keep all carried themes and all prose).
 
 ## Landscape update (when new or re-updated signals arrived, or the gate said stale)
 
