@@ -23,6 +23,8 @@ membership is never filtered by ack state.
   unshown_expired_tail     expired deadlines not yet shown once
   aged_out_urgents         undated urgents past URGENT_MAX_AGE_DAYS
   lapsed_deadline_urgents  deadline urgents the rule no longer forces
+  coming_up_changed        channels whose coming-up list (or its "and N more"
+                           count, or a noted marker) no longer matches the rule
 
 --pre keys, per channel:
   carryover.themes         prior themes with surviving `signal_ids` (draftable)
@@ -36,6 +38,9 @@ membership is never filtered by ack state.
                            `in_window_member_ids` are draftable; `resembles`
                            is an entity-overlap pointer to a prior theme
   urgent_candidates / deadline_hits  computed inputs to the urgent list
+  coming_up / coming_up_more  the channel's coming-up list as the finish step
+                           will write it (plus each item's `origin`), so the
+                           summary can mention it
   lifecycle                per-theme trend, plus fading / retire /
                            rename_eligible name lists
   delta_precompute         movement inputs
@@ -53,9 +58,27 @@ Landscape fields (schema v3), all computed here except summary and why:
                      skips signals older than NOTABLE_MAX_AGE_DAYS and ones an
                      earlier landscape listed unless the server updated them
   urgent_signals     ordinary urgents (capped, aged out after
-                     URGENT_MAX_AGE_DAYS when undated) plus every deadline in
+                     URGENT_MAX_AGE_DAYS when undated, and never one dated more
+                     than MANDATORY_URGENT_DAYS out) plus every deadline in
                      the mandatory band, tagged `"via": "deadline"`; `ack` is
                      present only as "acknowledged"
+  coming_up          urgents dated more than MANDATORY_URGENT_DAYS out, from the
+                     window and the archive's deadline index alike, nearest
+                     first, COMING_UP_CAP at most: `{id, title, date}` plus
+                     `ack` as "acknowledged"; handled ones are left out. Never
+                     shares an id with urgent_signals: at MANDATORY_URGENT_DAYS
+                     an item hands over to the urgent list's deadline rule. An
+                     acknowledged item stays until ACK_FINAL_NAG_DAYS, when the
+                     final reminder takes it to the urgent list, unless it is
+                     an ordinary urgent before then.
+  coming_up_more     how many more qualify beyond the cap (0 when none)
+  updated_since_seen signals the user was already shown (listed on an urgent,
+                     coming-up, notable or updated list of an earlier
+                     landscape) or noted, whose server update note is newer
+                     than that showing or note: `{id, title, note}`, newest
+                     note first, UPDATED_SINCE_SEEN_CAP at most. Handled and
+                     expired items are left out. Present only when not empty.
+  updated_since_seen_more  how many more qualify beyond the cap (only with the list)
   entities_to_watch  entities in 2+ of the channel's signals that are not a
                      theme subject; `family` names the server's parent entity
                      when there is one
@@ -73,16 +96,21 @@ from pathlib import Path
 
 from ack import (
     annotate_ack_statuses,
+    bounded_corpus,
     effective_statuses,
     expired_tail_already_shown,
     load_ack_store,
+    note_added_since,
     pending_transitions,
     persist_effective_transitions,
 )
 from triage import (
     _deadline_radar,
-    _load_deadline_archive,
+    _parse_deadline,
+    deadline_beyond_mandatory_band,
+    deadline_more_than,
     entities_to_watch,
+    load_live_deadline_archive,
     ulid_created_at,
     urgent_aged_out,
     urgent_top,
@@ -92,6 +120,7 @@ from params import (
     ARCHIVE_LOOKBACK_DAYS,
     CLUSTER_ARCHIVED_SAMPLE,
     CLUSTER_ENTITY_OVERLAP_MIN,
+    COMING_UP_CAP,
     MANDATORY_URGENT_DAYS,
     NOTABLE_CAP,
     NOTABLE_HISTORY_DAYS,
@@ -103,6 +132,8 @@ from params import (
     THEME_FADING_DAYS,
     THEME_RETIRE_DAYS,
     TREND_EMERGING_DAYS,
+    UPDATED_SINCE_SEEN_CAP,
+    SEEN_HISTORY_DAYS,
 )
 
 def _iso(value: datetime | None) -> str | None:
@@ -152,8 +183,18 @@ def prior_since(prior_landscape: dict | None) -> str | int | None:
     return prior_landscape.get("as_of") or prior_landscape.get("updated_through_seq")
 
 
-def _referenced_ids(section: dict) -> set[str]:
+def _referenced_ids(section: dict, include_coming_up: bool = False) -> set[str]:
+    """Ids a landscape section points at on its window surfaces.
+
+    Coming-up and updated entries can point into the archive. Count them in
+    the final delta so a signal moving between surfaces stays referenced.
+    """
     ids: set[str] = set()
+    if include_coming_up:
+        for surface in ("coming_up", "updated_since_seen"):
+            for item in section.get(surface) or []:
+                if isinstance(item, dict) and isinstance(item.get("id"), str):
+                    ids.add(item["id"])
     for theme in section.get("active_themes") or []:
         ids.update(sid for sid in theme.get("signal_ids") or [] if isinstance(sid, str))
     for urgent in section.get("urgent_signals") or []:
@@ -525,8 +566,9 @@ def delta_precompute(
     output: dict[str, dict] = {}
     for channel in sorted(channels):
         prior_section = prior_channels.get(channel) or {}
-        prior_ids = _referenced_ids(prior_section)
         current_ids = active_by_channel.get(channel, set())
+        # Coming-up and update entries count here only if they are still in the window.
+        prior_ids = _referenced_ids(prior_section) | (_referenced_ids(prior_section, True) & current_ids)
         old_ranks = {theme.get("theme"): index + 1 for index, theme in enumerate(prior_section.get("active_themes") or [])}
         new_ranks = {theme.get("theme"): index + 1 for index, theme in enumerate(current_themes.get(channel, []))}
         rank_changes = [
@@ -553,7 +595,11 @@ def deadline_hits(state_signals: list[dict], archive_signals: list[dict], now: d
 
 
 def deadline_archive(now: datetime) -> list[dict]:
-    """Read the archive coverage the DEADLINE radar contract requires.
+    """Read the archive coverage the deadline rules require.
+
+    The radar window's records and the coming-up list's (deadline more than
+    MANDATORY_URGENT_DAYS out) in one read; each rule applies its own window,
+    and ack resolution sees every snapshot either rule can list.
 
     Deliberately not `read_archive_slice`: that slice bounds by ULID *creation*
     time (ARCHIVE_LOOKBACK_DAYS), which is right for birth clustering and wrong
@@ -564,7 +610,7 @@ def deadline_archive(now: datetime) -> list[dict]:
     picks archive files by deadline rather than by the month a signal was
     archived, so the two agree.
     """
-    archived, _skipped = _load_deadline_archive(now, RADAR_HORIZON_DAYS)
+    archived, _skipped = load_live_deadline_archive(now, RADAR_HORIZON_DAYS)
     return archived
 
 
@@ -595,6 +641,90 @@ def mandatory_deadline_records(radar: list[dict], ack_statuses: dict[str, str]) 
             continue
         selected.append(record)
     return selected
+
+
+def ordinary_urgent_ids(state_signals: list[dict], ack_statuses: dict[str, str], now: datetime) -> set[str]:
+    """The ids the finish step lists as ordinary urgents (capped, window only)."""
+    surfaced = [
+        signal for signal in _active(state_signals)
+        if ack_statuses.get(signal.get("id")) not in ("handled", "expired")
+    ]
+    return {signal["id"] for items in urgent_top(surfaced, now=now).values() for signal in items}
+
+
+def coming_up_records(
+    state_signals: list[dict],
+    archive_signals: list[dict],
+    now: datetime,
+    ack_statuses: dict[str, str],
+    urgent_ids: set[str] | None = None,
+) -> dict[str, list[dict]]:
+    """Every item that qualifies for a channel's coming-up list, nearest first.
+
+    An item qualifies when the server rated it urgent, it is active, the user
+    has not handled it, and its deadline is far enough away (no far limit):
+    - not acknowledged: more than MANDATORY_URGENT_DAYS; at that point it
+      hands over to the urgent list through the mandatory-deadline rule;
+    - acknowledged: more than ACK_FINAL_NAG_DAYS, marked as noted; the final
+      reminder on the urgent list takes it over in the last days. Between the
+      two bands it stays here unless it is already an ordinary urgent
+      (`urgent_ids`, see `ordinary_urgent_ids`): never on both lists.
+    `state_signals` is the whole window, retired records included, so state
+    wins over an archived snapshot of the same id exactly as in the radar.
+    Returns `{channel: [{signal, origin, deadline_date, deadline_instant}]}`
+    with the full list; `coming_up_section` applies the cap. One rule, one
+    implementation: finish, gate, `--pre` and validate all call this.
+    """
+    state_ids = {signal.get("id") for signal in state_signals}
+    urgent_ids = urgent_ids or set()
+    by_channel: dict[str, list[dict]] = {}
+
+    def consider(signal: dict, origin: str) -> None:
+        if signal.get("status", "active") != "active" or signal.get("handling") != "urgent":
+            return
+        channel = signal.get("channel")
+        if not isinstance(channel, str) or not isinstance(signal.get("id"), str):
+            return
+        status = ack_statuses.get(signal["id"], "open")
+        if status in ("handled", "expired"):
+            return
+        floor = ACK_FINAL_NAG_DAYS if status == "acknowledged" else MANDATORY_URGENT_DAYS
+        if not deadline_more_than(signal.get("deadline_at"), now, floor):
+            return
+        if signal["id"] in urgent_ids:
+            return
+        instant, day = _parse_deadline(signal.get("deadline_at"))
+        by_channel.setdefault(channel, []).append(
+            {"signal": signal, "origin": origin, "deadline_date": day, "deadline_instant": instant}
+        )
+
+    for signal in state_signals:
+        consider(signal, "in-window")
+    for signal in archive_signals:
+        if signal.get("id") in state_ids:
+            continue  # state wins — the archived snapshot is never consulted
+        consider(signal, "archived")
+    for records in by_channel.values():
+        records.sort(key=lambda record: (
+            record["deadline_instant"],
+            -int(record["signal"].get("updated_seq") or 0),
+            str(record["signal"].get("id")),
+        ))
+    return by_channel
+
+
+def coming_up_section(
+    records: list[dict], ack_statuses: dict[str, str], cap: int = COMING_UP_CAP
+) -> tuple[list[dict], int]:
+    """The written list (first `cap` records) and the "and N more" count."""
+    entries = []
+    for record in records[:cap]:
+        sid = record["signal"]["id"]
+        entry = {"id": sid, "title": record["signal"].get("title"), "date": record["deadline_date"].isoformat()}
+        if ack_statuses.get(sid) == "acknowledged":
+            entry["ack"] = "acknowledged"
+        entries.append(entry)
+    return entries, max(0, len(records) - cap)
 
 
 STATE_DIR = Path(os.environ.get("AMBYT_STATE_DIR") or (Path.home() / ".ambyt")).expanduser()
@@ -665,6 +795,136 @@ def record_notables(history: dict, landscape: dict, state_signals: list[dict], n
         if isinstance(entry, dict) and (_parse_time(entry.get("shown_at")) or now) >= cutoff
     }
     return {"version": 1, "shown": kept}
+
+
+# Which signals earlier landscapes listed (urgent, coming-up, notable or
+# updated), at which updated_seq, and whether as an update. Written
+# only by the landscape write step.
+SEEN_HISTORY_PATH = STATE_DIR / "ambyt_seen.json"
+_SEEN_SURFACES = ("urgent_signals", "coming_up", "notable_signals", "updated_since_seen")
+
+
+def load_seen_history(path: Path | None = None) -> dict:
+    """Read the seen history, tolerating a missing or unreadable file."""
+    path = path or SEEN_HISTORY_PATH
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {"version": 1, "seen": {}}
+    if not isinstance(value, dict) or not isinstance(value.get("seen"), dict):
+        return {"version": 1, "seen": {}}
+    return value
+
+
+def _listed_seen_ids(landscape: dict | None, surfaces: tuple[str, ...] = _SEEN_SURFACES) -> set[str]:
+    return {
+        item["id"]
+        for section in ((landscape or {}).get("channels") or {}).values()
+        if isinstance(section, dict)
+        for surface in surfaces
+        for item in section.get(surface) or []
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+    }
+
+
+def updated_since_seen(
+    signals: list[dict],
+    history: dict,
+    ack_store: dict,
+    ack_statuses: dict[str, str],
+    current_seq: int,
+    prior: dict | None = None,
+    *,
+    radar_archive: list[dict] | None = None,
+) -> list[tuple[dict, int]]:
+    """Return the qualifying signals and their seen baselines, newest note first.
+
+    The baseline is the later of the last showing and the user's ack. For ids
+    without history, the prior landscape counts as a showing at its watermark.
+    A same-watermark re-run replays the displayed and overflow candidates
+    unless an ack now covers the note.
+    """
+    seen = history.get("seen") or {}
+    acks = ack_store.get("acks") or {}
+    prior_seq = (prior or {}).get("updated_through_seq")
+    prior_listed = _listed_seen_ids(prior) if isinstance(prior_seq, int) else set()
+    picked: list[tuple[dict, int]] = []
+    for sid, signal in bounded_corpus(signals, radar_archive).items():
+        if not sid or signal.get("status", "active") != "active":
+            continue
+        if not signal.get("update_note") or not isinstance(signal.get("update_note_seq"), int):
+            continue
+        if ack_statuses.get(sid) in ("handled", "expired"):
+            continue
+        entry = seen.get(sid)
+        entry = entry if isinstance(entry, dict) else {}
+        record = acks.get(sid)
+        ack_seq = record.get("ack_seq") if isinstance(record, dict) and record.get("status") == "acknowledged" else None
+        seen_seq = entry.get("seq")
+        if entry.get("through_seq") == current_seq:
+            if isinstance(ack_seq, int) and not note_added_since(signal, ack_seq):
+                continue
+            if (entry.get("updated") is True or entry.get("updated") == "more") and isinstance(seen_seq, int):
+                picked.append((signal, seen_seq))
+            continue
+        baselines = []
+        if isinstance(seen_seq, int) and isinstance(entry.get("through_seq"), int):
+            baselines.append(seen_seq)
+        elif sid in prior_listed:
+            # The prior watermark is a fallback. A recorded baseline can be
+            # earlier when a listing on another surface kept a note over the cap.
+            baselines.append(prior_seq)
+        if isinstance(ack_seq, int):
+            baselines.append(ack_seq)
+        baseline = max(baselines, default=None)
+        if baseline is not None and note_added_since(signal, baseline):
+            picked.append((signal, baseline))
+    return sorted(picked, key=lambda item: (item[0]["update_note_seq"], item[0]["id"]), reverse=True)
+
+
+def record_seen(
+    history: dict,
+    landscape: dict,
+    signals: list[dict],
+    now: datetime,
+    *,
+    overflow: dict[str, int] | None = None,
+    prior: dict | None = None,
+) -> dict:
+    """Record showings and preserve baselines for notes beyond the cap."""
+    by_id = {signal.get("id"): signal for signal in signals if signal.get("id")}
+    through = landscape.get("updated_through_seq")
+    seen = dict(history.get("seen") or {})
+    at = _iso(now)
+    prior_seq = (prior or {}).get("updated_through_seq")
+    if isinstance(prior_seq, int):
+        for sid in _listed_seen_ids(prior):
+            seen.setdefault(sid, {"seq": prior_seq, "through_seq": prior_seq, "updated": False, "at": at})
+    overflow = overflow or {}
+    listed = _listed_seen_ids(landscape)
+    updated_ids = _listed_seen_ids(landscape, ("updated_since_seen",))
+    for sid in sorted(listed | overflow.keys()):
+        entry = seen.get(sid)
+        entry = entry if isinstance(entry, dict) else {}
+        if sid in overflow:
+            # Keep the unread note eligible even if another surface lists
+            # this signal, or the write step removes its re-opened ack.
+            if entry.get("through_seq") != through:
+                seen[sid] = {"seq": overflow[sid], "through_seq": through, "updated": "more", "at": at}
+            elif sid in listed:
+                seen[sid] = dict(entry, at=at)
+        elif sid in by_id:
+            seq = int(by_id[sid].get("updated_seq") or 0)
+            if entry.get("seq") == seq:
+                seen[sid] = dict(entry, at=at)
+            else:
+                seen[sid] = {"seq": seq, "through_seq": through, "updated": sid in updated_ids, "at": at}
+    cutoff = now.astimezone(timezone.utc) - timedelta(days=SEEN_HISTORY_DAYS)
+    kept = {
+        sid: entry for sid, entry in seen.items()
+        if isinstance(entry, dict) and (_parse_time(entry.get("at")) or now) >= cutoff
+    }
+    return {"version": 1, "seen": kept}
 
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
@@ -748,6 +1008,9 @@ def build_pre(state: dict, prior: dict | None, now: datetime) -> dict:
     archive, skipped = read_archive_slice(ARCHIVE_DIR, now)
     archive = annotate_ack_statuses(archive, ack_statuses)
     radar_archive = annotate_ack_statuses(radar_archive, ack_statuses)
+    coming_up = coming_up_records(
+        raw_state, radar_archive, now, ack_statuses, ordinary_urgent_ids(raw_state, ack_statuses, now)
+    )
     carry = build_carryover(prior, all_state)
     prior_themes = carry["carryover"]
     lifecycle = compute_lifecycle(prior_themes, all_state + archive, now)
@@ -788,9 +1051,11 @@ def build_pre(state: dict, prior: dict | None, now: datetime) -> dict:
     delta = delta_precompute(prior, active, prior_themes)
     state_by_id = {signal.get("id"): signal for signal in all_state if signal.get("id")}
     prior_channels = (prior or {}).get("channels") or {}
-    channels = _channels(active, prior_channels, prior_themes)
+    channels = _channels(active, prior_channels, prior_themes, coming_up)
     result_channels: dict[str, dict] = {}
     for channel in channels:
+        coming_entries, coming_more = coming_up_section(coming_up.get(channel, []), ack_statuses)
+        origins = {record["signal"]["id"]: record["origin"] for record in coming_up.get(channel, [])}
         drops = [drop for drop in carry["drops"] if drop.get("channel") == channel]
         channel_life = lifecycle["channels"].get(channel, {})
         result_channels[channel] = {
@@ -807,6 +1072,8 @@ def build_pre(state: dict, prior: dict | None, now: datetime) -> dict:
                 dict(_grounded_entry(record["signal"]), date=record["deadline_date"].isoformat(), origin=record["origin"])
                 for record in radar if record["signal"].get("channel") == channel
             ],
+            "coming_up": [dict(entry, origin=origins[entry["id"]]) for entry in coming_entries],
+            "coming_up_more": coming_more,
             "lifecycle": {
                 "themes": channel_life,
                 "fading": [name for name, item in channel_life.items() if item.get("trend") == "fading"],
@@ -907,7 +1174,7 @@ def _final_delta(prior: dict, channels: dict[str, dict]) -> dict:
     for channel in sorted(set(prior_channels) | set(channels)):
         old = prior_channels.get(channel) or {}
         new = channels.get(channel) or {}
-        old_ids, new_ids = _referenced_ids(old), _referenced_ids(new)
+        old_ids, new_ids = _referenced_ids(old, True), _referenced_ids(new, True)
         old_ranks = {theme.get("theme"): index + 1 for index, theme in enumerate(old.get("active_themes") or [])}
         new_ranks = {theme.get("theme"): index + 1 for index, theme in enumerate(new.get("active_themes") or [])}
         output[channel] = {
@@ -943,6 +1210,9 @@ def build_finish(
     draft: dict,
     now: datetime,
     radar_archive: list[dict] | None = None,
+    *,
+    ack_store: dict | None = None,
+    seen_history: dict | None = None,
 ) -> tuple[dict, list[dict]]:
     """Return the v3 skeleton and named prose slots, without writing a file."""
     all_state, active = list(state.get("signals") or []), _active(list(state.get("signals") or []))
@@ -968,12 +1238,26 @@ def build_finish(
     # stays, keeps its marker, and still occupies a slot under the urgent cap.
     # Theme membership is never touched by ack state — themes record the state
     # of the world, acks record the user's relationship to it.
-    ack_statuses = effective_statuses(load_ack_store(), all_state, now, radar_archive)
+    if ack_store is None:
+        ack_store = load_ack_store()
+    if seen_history is None:
+        seen_history = load_seen_history()
+    ack_statuses = effective_statuses(ack_store, all_state, now, radar_archive)
+    current_seq = max((signal.get("updated_seq", 0) for signal in all_state), default=0)
+    prior_seq = (prior or {}).get("updated_through_seq")
+    updated_records = [
+        signal for signal, _baseline in updated_since_seen(
+            all_state, seen_history, ack_store, ack_statuses, current_seq, prior, radar_archive=radar_archive,
+        )
+    ]
     suppressed = {sid for sid, status in ack_statuses.items() if status in ("handled", "expired")}
     surfaced = [signal for signal in active if signal.get("id") not in suppressed]
     ordinary_urgent = urgent_candidates(surfaced, now)
-    already_shown = shown_notables(
-        load_notable_history(), max((signal.get("updated_seq", 0) for signal in all_state), default=0)
+    already_shown = shown_notables(load_notable_history(), current_seq)
+
+    coming_up = coming_up_records(
+        all_state, radar_archive, now, ack_statuses,
+        {signal["id"] for signals in ordinary_urgent.values() for signal in signals},
     )
 
     mandatory_by_channel: dict[str, list[dict]] = {}
@@ -981,15 +1265,16 @@ def build_finish(
         mandatory_by_channel.setdefault(str(record["signal"].get("channel")), []).append(record)
 
     # The finish key set is "channels with something to say" — active
-    # signals, drafted themes, or a forced deadline whose signal already left
-    # the window. Unioning in the PRIOR landscape's keys (as this did) made an
-    # emptied channel self-perpetuate with model-written padding forever.
+    # signals, drafted themes, a forced deadline whose signal already left
+    # the window, a coming-up item, or an update note.
     # `--pre` still unions them: it needs prior keys to compute carryover/drops.
     drafted_with_themes = {channel: themes for channel, themes in drafted.items() if themes}
     channels = _channels(
         active,
         drafted_with_themes,
         [record["signal"] for records in mandatory_by_channel.values() for record in records],
+        coming_up,
+        updated_records,
     )
     sections: dict[str, dict] = {}
     slots: list[dict] = []
@@ -1080,14 +1365,23 @@ def build_finish(
             if ack_statuses.get(signal["id"]) == "acknowledged":
                 entry["ack"] = "acknowledged"
             notables.append(entry)
+        coming_entries, coming_more = coming_up_section(coming_up.get(channel, []), ack_statuses)
         section = {
             "summary": prior_section.get("summary", ""), "urgent_signals": urgent,
+            "coming_up": coming_entries, "coming_up_more": coming_more,
             "active_themes": finalized_themes, "notable_signals": notables,
             "entities_to_watch": entities_to_watch(
                 [signal for signal in active if signal.get("channel") == channel],
                 finalized_themes,
             ),
         }
+        channel_updated = [signal for signal in updated_records if signal.get("channel") == channel]
+        if channel_updated:
+            section["updated_since_seen"] = [
+                {"id": signal["id"], "title": signal.get("title"), "note": signal.get("update_note")}
+                for signal in channel_updated[:UPDATED_SINCE_SEEN_CAP]
+            ]
+            section["updated_since_seen_more"] = max(0, len(channel_updated) - UPDATED_SINCE_SEEN_CAP)
         sections[channel] = section
         summary_slot = {"slot": f"channels.{channel}.summary"}
         if "summary" in prior_section:
@@ -1100,15 +1394,20 @@ def build_finish(
         slots.append(summary_slot)
         for entry in urgent:
             sid = entry["id"]
-            slot = {"slot": f"channels.{channel}.urgent.{sid}.why", "context": _grounded_entry(active_by_id.get(sid) or next((record["signal"] for record in mandatory if record["signal"].get("id") == sid), {}))}
+            urgent_signal = urgent_by_id[sid]
+            slot = {"slot": f"channels.{channel}.urgent.{sid}.why", "context": _grounded_entry(urgent_signal)}
             if sid in mandatory_meta:
                 slot["context"].update({"date": mandatory_meta[sid]["deadline_date"].isoformat(), "origin": mandatory_meta[sid]["origin"]})
+            # A note written since the prior landscape says what an update
+            # added: the cue to re-read a pre-filled `why`.
+            if urgent_signal.get("update_note") and note_added_since(urgent_signal, prior_seq):
+                slot["context"]["update_note"] = urgent_signal["update_note"]
             if sid in prior_urgent and "why" in prior_urgent[sid]:
                 slot["value"] = prior_urgent[sid]["why"]
             slots.append(slot)
     if errors:
         raise ValueError("draft rejected (" + str(len(errors)) + " violation(s), all listed):\n  " + "\n  ".join(errors))
-    skeleton = {"version": 3, "as_of": _iso(now), "updated_through_seq": max((signal.get("updated_seq", 0) for signal in all_state), default=0), "channels": sections}
+    skeleton = {"version": 3, "as_of": _iso(now), "updated_through_seq": current_seq, "channels": sections}
     if prior is not None:
         skeleton["delta"] = _final_delta(prior, sections)
     return skeleton, slots
@@ -1164,12 +1463,16 @@ def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
     for section in channels.values():
         if not isinstance(section, dict):
             continue
-        for surface in ("urgent_signals", "notable_signals"):
+        for surface in _SEEN_SURFACES:
             for item in section.get(surface) or []:
                 if not isinstance(item, dict) or not item.get("id"):
                     continue
                 sid = str(item["id"])
                 status = statuses.get(sid, "open")
+                if surface == "updated_since_seen":
+                    if status != "open":
+                        unapplied_acks.add(sid)
+                    continue
                 marked = item.get("ack") == "acknowledged"
                 if status in ("handled", "expired") or (status == "acknowledged") != marked:
                     unapplied_acks.add(sid)
@@ -1226,6 +1529,26 @@ def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
         and record["signal"].get("id") not in shown
     })
 
+    # The coming-up list changes by the clock (an item hands over to the urgent
+    # list at MANDATORY_URGENT_DAYS) and by replies (handled leaves, noted is
+    # marked), so recompute it and compare. A landscape written before the list
+    # existed has none, and reads as changed whenever an item qualifies.
+    expected_coming = coming_up_records(
+        state_signals, radar_archive, now, statuses, ordinary_urgent_ids(state_signals, statuses, now)
+    )
+    coming_up_changed = []
+    for channel in sorted(set(expected_coming) | {str(key) for key in channels}):
+        entries, more = coming_up_section(expected_coming.get(channel, []), statuses)
+        section = channels.get(channel)
+        section = section if isinstance(section, dict) else {}
+        written = [
+            (item.get("id"), item.get("title"), item.get("date"), item.get("ack"))
+            for item in section.get("coming_up") or [] if isinstance(item, dict)
+        ]
+        wanted = [(entry["id"], entry["title"], entry["date"], entry.get("ack")) for entry in entries]
+        if written != wanted or int(section.get("coming_up_more") or 0) != more:
+            coming_up_changed.append(channel)
+
     pending = [
         {"id": item["id"], "from": item["from"], "to": item["to"]}
         for item in pending_transitions(store, state_signals, now, radar_archive)
@@ -1243,10 +1566,11 @@ def build_gate(state: dict, landscape: dict | None, now: datetime) -> dict:
         "unshown_expired_tail": unshown_tail,
         "aged_out_urgents": aged_out,
         "lapsed_deadline_urgents": lapsed,
+        "coming_up_changed": coming_up_changed,
     }
     result["stale"] = bool(
         pending or unapplied_acks or result["newly_mandatory_urgents"] or result["final_nag_due"] or unshown_tail
-        or aged_out or lapsed
+        or aged_out or lapsed or coming_up_changed
     )
     return result
 
@@ -1297,7 +1621,11 @@ def main() -> None:
             return
         draft = _load_json(draft_path, required=True) if draft_path else None
         radar_archive = deadline_archive(now)
-        skeleton, slots = build_finish(state, prior, draft or {}, now, radar_archive)
+        seen_history = load_seen_history()
+        ack_store = load_ack_store()
+        skeleton, slots = build_finish(
+            state, prior, draft or {}, now, radar_archive, ack_store=ack_store, seen_history=seen_history,
+        )
         if prose_path is None:
             print(json.dumps({"landscape": skeleton, "slots": slots}, indent=2))
             return
@@ -1309,17 +1637,32 @@ def main() -> None:
         # Same crash-safety contract as the ack store: a partial landscape
         # write would hard-fail every later _load_json of the prior.
         written = _apply_prose(skeleton, slots, prose)
+        state_signals = list(state.get("signals") or [])
+        displayed_updates = _listed_seen_ids(written, ("updated_since_seen",))
+        overflow = {
+            signal["id"]: baseline
+            for signal, baseline in updated_since_seen(
+                state_signals, seen_history, ack_store,
+                effective_statuses(ack_store, state_signals, now, radar_archive),
+                current_seq, prior, radar_archive=radar_archive,
+            )
+            if signal["id"] not in displayed_updates
+        }
         _atomic_write_json(LANDSCAPE_PATH, written)
         _atomic_write_json(
             NOTABLE_HISTORY_PATH,
-            record_notables(load_notable_history(), written, list(state.get("signals") or []), now),
+            record_notables(load_notable_history(), written, state_signals, now),
+        )
+        _atomic_write_json(
+            SEEN_HISTORY_PATH,
+            record_seen(
+                seen_history, written, radar_archive + state_signals, now, overflow=overflow, prior=prior,
+            ),
         )
         # `--pre` is intentionally pure. The finish/prose path is the one
         # mechanical write step, so it is also where automatic lifecycle facts
         # become durable. The helper is idempotent across validate-fix reruns.
-        persist_effective_transitions(
-            list(state.get("signals") or []), STATE_DIR, now, radar_archive
-        )
+        persist_effective_transitions(state_signals, STATE_DIR, now, radar_archive)
         print(json.dumps({"written": str(LANDSCAPE_PATH)}, indent=2))
     except ValueError as exc:
         print(f"assemble: {exc}", file=sys.stderr)

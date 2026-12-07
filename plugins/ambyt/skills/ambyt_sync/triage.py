@@ -59,7 +59,9 @@ hand why a rule came out the way it did:
     --urgent-top [N]      Per channel, list `handling=urgent` signals with the
                           deterministic sort applied (importance desc, ties by
                           updated_seq desc), capped at N (default 5), noting any
-                          dropped beyond N.
+                          dropped beyond N. An urgent whose deadline is more
+                          than 14 days away is left out: it belongs on the
+                          landscape's coming-up list, not the urgent list.
     --theme-key A,B,C     Given a theme's signal IDs, print its composite sort
                           key — `max_importance`, `count`, `max_updated_seq` —
                           so themes can be ordered without hand-computing.
@@ -168,7 +170,13 @@ import sys
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
-from params import DEADLINE_TAIL_DAYS, RADAR_HORIZON_DAYS, URGENT_CAP, URGENT_MAX_AGE_DAYS
+from params import (
+    DEADLINE_TAIL_DAYS,
+    MANDATORY_URGENT_DAYS,
+    RADAR_HORIZON_DAYS,
+    URGENT_CAP,
+    URGENT_MAX_AGE_DAYS,
+)
 
 # Resolve the state directory the same way sync.py does (AMBYT_STATE_DIR, else
 # ~/.ambyt) so reads find what sync.py wrote regardless of cwd. `--state-dir`
@@ -896,15 +904,13 @@ def update_deadline_index(
     os.replace(tmp, target)
 
 
-def _load_deadline_archive(now: datetime, horizon: int = RADAR_HORIZON_DAYS) -> tuple[list[dict], int]:
-    """The archived records the deadline radar needs, whichever month archived them.
+def _load_archived_deadlines(now: datetime, keep) -> tuple[list[dict], int]:
+    """The newest archived snapshot of every id whose `deadline_at` passes `keep`.
 
-    Returns (records, skipped_count): the newest archived snapshot of every id
-    whose `deadline_at` lands in the radar window at `now`. Through a valid
-    deadline index it reads only the files holding such a snapshot; without
-    one it reads the whole archive. Both paths return the same records. The
-    radar, the finish step's mandatory urgents and the validator all call this
-    one loader, so none of them can see a deadline the others miss.
+    `keep(deadline_at, now)` decides from the raw `deadline_at` value alone.
+    Through a valid deadline index this reads only the files holding such a
+    snapshot; without one it reads the whole archive. Both paths return the
+    same records. Returns (records, skipped_count).
     """
     index = load_deadline_index(ARCHIVE_DIR)
     if index is None:
@@ -913,7 +919,7 @@ def _load_deadline_archive(now: datetime, horizon: int = RADAR_HORIZON_DAYS) -> 
     else:
         wanted = {
             sid for sid, entry in index["deadlines"].items()
-            if _deadline_in_radar_window(entry.get("deadline_at"), now, horizon)
+            if keep(entry.get("deadline_at"), now)
         }
         files = {Path(index["deadlines"][sid]["file"]).stem for sid in wanted}
         if not files:
@@ -922,9 +928,60 @@ def _load_deadline_archive(now: datetime, horizon: int = RADAR_HORIZON_DAYS) -> 
     records = [
         s for s in archived
         if (wanted is None or s.get("id") in wanted)
-        and _deadline_in_radar_window(s.get("deadline_at"), now, horizon)
+        and keep(s.get("deadline_at"), now)
     ]
     return records, skipped
+
+
+def _load_deadline_archive(now: datetime, horizon: int = RADAR_HORIZON_DAYS) -> tuple[list[dict], int]:
+    """The archived records the deadline radar needs, whichever month archived them.
+
+    Returns (records, skipped_count): the newest archived snapshot of every id
+    whose `deadline_at` lands in the radar window at `now`. The radar, the
+    finish step's mandatory urgents and the validator all call this one
+    loader, so none of them can see a deadline the others miss.
+    """
+    return _load_archived_deadlines(
+        now, lambda deadline_at, at: _deadline_in_radar_window(deadline_at, at, horizon)
+    )
+
+
+def deadline_more_than(deadline_at: object, now: datetime, days: int) -> bool:
+    """Whether a raw `deadline_at` is strictly more than `days` away at `now`.
+
+    Exact instants, like every other deadline window. An unparseable deadline
+    never qualifies.
+    """
+    instant = _parse_deadline_instant(deadline_at)
+    return instant is not None and deadline_remaining(instant, now) > timedelta(days=days)
+
+
+def deadline_beyond_mandatory_band(deadline_at: object, now: datetime) -> bool:
+    """Whether a raw `deadline_at` is more than MANDATORY_URGENT_DAYS away.
+
+    The coming-up list's lower bound, with no far limit. It is the exact
+    complement, on the future side, of the mandatory band
+    (0 <= remaining <= MANDATORY_URGENT_DAYS): at exactly 14 days an item has
+    handed over to the urgent list. An unparseable deadline never qualifies.
+    """
+    return deadline_more_than(deadline_at, now, MANDATORY_URGENT_DAYS)
+
+
+def load_live_deadline_archive(now: datetime, horizon: int = RADAR_HORIZON_DAYS) -> tuple[list[dict], int]:
+    """Every archived record a landscape run looks at by deadline, in one read.
+
+    The radar window's records plus the coming-up list's (deadline more than
+    MANDATORY_URGENT_DAYS out). The finish step, the gate and the validator
+    use this one list for the radar, the coming-up list and ack resolution, so
+    an archived snapshot that re-opens an ack (an extended deadline) is seen
+    by all of them alike. The radar and the coming-up rule each apply their
+    own window to it.
+    """
+    return _load_archived_deadlines(
+        now,
+        lambda deadline_at, at: _deadline_in_radar_window(deadline_at, at, horizon)
+        or deadline_beyond_mandatory_band(deadline_at, at),
+    )
 
 
 def _deadline_radar(
@@ -1180,6 +1237,7 @@ def _print_urgent_top(signals: list[dict], n: int) -> None:
             and signal.get("handling") == "urgent"
             and _is_active(signal)
             and not urgent_aged_out(signal, now)
+            and not deadline_beyond_mandatory_band(signal.get("deadline_at"), now)
         ]
         urgent = urgent_top(signals, n).get(cid, [])
         for s in urgent[:n]:
@@ -1194,7 +1252,10 @@ def urgent_top(
 ) -> dict[str, list[dict]]:
     """Return active urgent signals per channel using --urgent-top's ordering.
 
-    Undated urgents older than URGENT_MAX_AGE_DAYS are left out.
+    Undated urgents older than URGENT_MAX_AGE_DAYS are left out. So is an
+    urgent whose deadline is more than MANDATORY_URGENT_DAYS away: it is on
+    the coming-up list instead, and an item is never on both. Its ordinary
+    slot goes to an undated or nearer urgent.
     """
     now = now or datetime.now(timezone.utc)
     result: dict[str, list[dict]] = {}
@@ -1206,6 +1267,7 @@ def urgent_top(
             and signal.get("handling") == "urgent"
             and _is_active(signal)
             and not urgent_aged_out(signal, now)
+            and not deadline_beyond_mandatory_band(signal.get("deadline_at"), now)
         ]
         urgent.sort(
             key=lambda signal: (

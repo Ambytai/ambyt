@@ -16,9 +16,8 @@ Checks:
   * referential integrity — every id / signal_id referenced exists in state,
     the referenced signal's `channel` matches the section key, and it is not a
     retired (`status="superseded"`) signal (retired signals are dropped, not
-    referenced). The one exception: a v3 urgent forced in by the
-    mandatory-deadline rule may name an archived signal; only those ids are
-    looked up in the archive.
+    referenced). Mandatory-deadline urgents, coming-up entries and update
+    entries can also reference archived signals.
   * theme exclusivity — each signal_id appears in ≤1 active_themes entry per
     channel.
   * active_themes order — matches the composite sort key (max importance desc,
@@ -30,7 +29,18 @@ Checks:
   * urgent_signals — at most 5 ordinary entries per channel (deadline-forced
     entries do not count toward the cap); sorted importance desc / updated_seq
     desc; every referenced signal is handling=urgent, except one forced in by
-    the mandatory-deadline rule; no undated urgent older than the age limit.
+    the mandatory-deadline rule; no undated urgent older than the age limit;
+    no urgent dated more than 14 days out (that one belongs on coming_up).
+  * coming_up (v3) — recomputed with assemble's own rule and compared: each
+    entry is an active, urgent-rated, same-channel signal (state, or the
+    archive by deadline) dated more than 14 days out and not handled; entries
+    are nearest first; at most 8, with `coming_up_more` counting the rest;
+    the list is complete; an acknowledged item carries `"ack": "acknowledged"`
+    and stays until its final 3 days unless it is an ordinary urgent;
+    and no id is on both coming_up and urgent_signals.
+  * updated_since_seen (v3) — at most 5 entries with the signal's id, title,
+    and update note, newest note first with ties by descending id. Its
+    overflow count is a non-negative integer and requires a non-empty list.
   * mandatory deadlines (v3) — every deadline inside the mandatory band, found
     with the radar's own loader, is listed in its channel's urgent_signals.
   * notable_signals (v3) — brief-only, and never also an urgent.
@@ -61,14 +71,31 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from ack import effective_statuses, load_ack_store
-from assemble import mandatory_deadline_records
-from triage import _deadline_radar, _load_archive, _load_deadline_archive, _parse_deadline_instant, deadline_remaining, entities_to_watch, urgent_aged_out
-from params import MANDATORY_URGENT_DAYS, RADAR_HORIZON_DAYS, URGENT_CAP, URGENT_MAX_AGE_DAYS
+from assemble import coming_up_records, coming_up_section, mandatory_deadline_records, ordinary_urgent_ids
+from triage import (
+    _deadline_radar,
+    _load_archive,
+    _parse_deadline_instant,
+    deadline_beyond_mandatory_band,
+    deadline_more_than,
+    deadline_remaining,
+    entities_to_watch,
+    load_live_deadline_archive,
+    urgent_aged_out,
+)
+from params import (
+    ACK_FINAL_NAG_DAYS, COMING_UP_CAP, MANDATORY_URGENT_DAYS,
+    RADAR_HORIZON_DAYS, UPDATED_SINCE_SEEN_CAP, URGENT_CAP, URGENT_MAX_AGE_DAYS,
+)
 
 # Per-surface allowlists for the v3 optional annotation fields. `acknowledged`
 # is the only ack value that ever reaches a written surface: `open` carries no
 # marker, and `handled`/`expired` are suppressed out of these lists entirely.
-ALLOWED_ACK = {"urgent_signals": {"acknowledged"}, "notable_signals": {"acknowledged"}}
+ALLOWED_ACK = {
+    "urgent_signals": {"acknowledged"},
+    "notable_signals": {"acknowledged"},
+    "coming_up": {"acknowledged"},
+}
 # The deadline-lane marker. Only the urgent surface carries it, and only the
 # mandatory-deadline rule sets it.
 ALLOWED_VIA = {"deadline"}
@@ -127,9 +154,8 @@ def _theme_key(signal_ids: list[str], by_id: dict[str, dict]) -> tuple[float, in
 def _archived_urgents(landscape: dict, by_id: dict[str, dict], radar_archive: list[dict]) -> dict[str, dict]:
     """The archived records behind urgent entries that are not in state.
 
-    Only the urgent list may name an archived signal, and only through the
-    mandatory-deadline rule, so the radar's own archive records (already loaded,
-    chosen by deadline) cover every case the finish step produces. For an
+    An archived urgent appears through the mandatory-deadline rule, so the
+    radar's own records cover every case the finish step produces. For an
     urgent id found in neither state nor the radar, the whole archive is read,
     and the checks below judge the record found there as before. Both
     paths use triage.py's loader rules: the newest `archived_at` wins, and on a
@@ -200,7 +226,8 @@ def validate(landscape: dict, state: dict) -> list[str]:
         # The same loader the finish step and `triage.py --deadlines` use —
         # archive files chosen by deadline, not by archive month — so producer
         # and validator cannot disagree about what has expired or is due.
-        radar_archive, _skipped = _load_deadline_archive(anchor, RADAR_HORIZON_DAYS)
+        # The same reader for the coming-up list: one archive read covers both.
+        radar_archive, _skipped = load_live_deadline_archive(anchor, RADAR_HORIZON_DAYS)
         try:
             ack_statuses = effective_statuses(load_ack_store(STATE_DIR), signals, anchor, radar_archive)
         except ValueError:
@@ -229,6 +256,23 @@ def validate(landscape: dict, state: dict) -> list[str]:
                     f"{record['deadline_date'].isoformat()} inside the mandatory band "
                     f"({MANDATORY_URGENT_DAYS} days); the finish step must list it"
                 )
+
+    # Validate coming-up entries and update notes against the same snapshots
+    # the finish step sees. An in-window copy takes precedence.
+    if version == 3:
+        expected = coming_up_records(
+            signals, radar_archive, anchor, ack_statuses, ordinary_urgent_ids(signals, ack_statuses, anchor)
+        )
+        lookup = {s.get("id"): s for s in radar_archive if s.get("id") not in by_id}
+        lookup.update(by_id)
+        for cid in sorted(set(expected) | {str(key) for key in channels}):
+            section = channels.get(cid)
+            v.extend(_validate_coming_up(
+                cid, section if isinstance(section, dict) else None,
+                expected.get(cid, []), lookup, ack_statuses, anchor,
+            ))
+            if isinstance(section, dict):
+                v.extend(_validate_updated_since_seen(cid, section, lookup))
 
     if version == 3 and "delta" in landscape:
         delta = landscape["delta"]
@@ -379,6 +423,12 @@ def _validate_channel(
                     f"[{cid}] urgent_signals includes {sid!r} whose handling is "
                     f"{s.get('handling')!r}, not 'urgent'"
                 )
+            if v3 and s.get("handling") == "urgent" and deadline_beyond_mandatory_band(s.get("deadline_at"), anchor_now):
+                v.append(
+                    f"[{cid}] urgent_signals includes {sid!r}, dated more than "
+                    f"{MANDATORY_URGENT_DAYS} days out; it belongs on coming_up, "
+                    "and an item is never on both lists"
+                )
             if not mandatory:
                 ordinary += 1
                 if s.get("handling") == "urgent" and urgent_aged_out(s, anchor or datetime.now(timezone.utc)):
@@ -409,6 +459,153 @@ def _validate_channel(
         v.extend(_validate_ack_fields(cid, "notable_signals", section.get("notable_signals") or [], ack_statuses))
         v.extend(_validate_ack_fields(cid, "urgent_signals", urgent, ack_statuses))
 
+    return v
+
+
+def _validate_updated_since_seen(cid: str, section: dict, lookup: dict[str, dict]) -> list[str]:
+    v: list[str] = []
+    listed = section.get("updated_since_seen", [])
+    if not isinstance(listed, list):
+        return [f"[{cid}] updated_since_seen is not an array"]
+    if len(listed) > UPDATED_SINCE_SEEN_CAP:
+        v.append(f"[{cid}] updated_since_seen has {len(listed)} entries; cap is {UPDATED_SINCE_SEEN_CAP}")
+    if "updated_since_seen_more" in section and not listed:
+        v.append(f"[{cid}] updated_since_seen_more requires a non-empty updated_since_seen list")
+    if listed or "updated_since_seen_more" in section:
+        more = section.get("updated_since_seen_more")
+        if type(more) is not int or more < 0:
+            v.append(f"[{cid}] updated_since_seen_more is {more!r}, expected a whole number >= 0")
+
+    order: list[tuple[int, str]] = []
+    for item in listed:
+        if not isinstance(item, dict):
+            v.append(f"[{cid}] updated_since_seen has a non-object entry")
+            continue
+        if set(item) != {"id", "title", "note"}:
+            v.append(f"[{cid}] updated_since_seen entries must have exactly the keys id, title and note")
+            continue
+        sid = item["id"]
+        signal = lookup.get(sid) if isinstance(sid, str) else None
+        if signal is None:
+            v.append(f"[{cid}] updated_since_seen references unknown signal id {sid!r}")
+            continue
+        if signal.get("channel") != cid or not _is_active(signal):
+            v.append(f"[{cid}] updated_since_seen references {sid!r}, expected an active signal from this channel")
+        for key, source_key in (("title", "title"), ("note", "update_note")):
+            expected_value = signal.get(source_key)
+            if item[key] != expected_value:
+                v.append(f"[{cid}] updated_since_seen entry {sid!r} has {key} {item[key]!r}, expected {expected_value!r}")
+        note_seq = signal.get("update_note_seq")
+        if not isinstance(note_seq, int) or not signal.get("update_note"):
+            v.append(f"[{cid}] updated_since_seen references {sid!r}, which has no update note with a sequence")
+        else:
+            order.append((note_seq, sid))
+    if order != sorted(order, reverse=True):
+        v.append(f"[{cid}] updated_since_seen is out of order (sort: update_note_seq desc, id desc)")
+    return v
+
+
+def _validate_coming_up(
+    cid: str,
+    section: dict | None,
+    expected: list[dict],
+    lookup: dict[str, dict],
+    ack_statuses: dict[str, str],
+    anchor: datetime,
+) -> list[str]:
+    """Check one channel's coming_up list against the recomputed rule."""
+    v: list[str] = []
+    if section is None:
+        if expected:
+            v.append(
+                f"[{cid}] channel is missing, but {len(expected)} item(s) qualify for its "
+                "coming_up list; the finish step must write the channel"
+            )
+        return v
+    listed = section.get("coming_up")
+    if listed is None:
+        listed = []
+        if expected:
+            v.append(f"[{cid}] missing 'coming_up' while {len(expected)} item(s) qualify")
+    if not isinstance(listed, list):
+        return [f"[{cid}] coming_up is not an array"]
+    more = section.get("coming_up_more", 0)
+    if not isinstance(more, int) or isinstance(more, bool) or more < 0:
+        v.append(f"[{cid}] coming_up_more is {more!r}, expected a whole number >= 0")
+        more = 0
+    urgent_ids = {
+        item.get("id") for item in section.get("urgent_signals") or [] if isinstance(item, dict)
+    }
+    expected_by_id = {record["signal"]["id"]: record for record in expected}
+    listed_ids: list[str] = []
+    for item in listed:
+        if not isinstance(item, dict):
+            v.append(f"[{cid}] coming_up has a non-object entry")
+            continue
+        sid = item.get("id", "?")
+        listed_ids.append(sid)
+        if sid in urgent_ids:
+            v.append(
+                f"[{cid}] signal {sid!r} appears in both urgent_signals and coming_up; "
+                "an item is never on both lists"
+            )
+        if sid in expected_by_id:
+            wanted_date = expected_by_id[sid]["deadline_date"].isoformat()
+            if item.get("date") != wanted_date:
+                v.append(f"[{cid}] coming_up entry {sid!r} has date {item.get('date')!r}, expected {wanted_date!r}")
+            # The title is the line the brief renders, so it must be the source's.
+            wanted_title = expected_by_id[sid]["signal"].get("title")
+            if item.get("title") != wanted_title:
+                v.append(f"[{cid}] coming_up entry {sid!r} has title {item.get('title')!r}, expected {wanted_title!r}")
+            marked = item.get("ack") == "acknowledged"
+            if (ack_statuses.get(sid) == "acknowledged") != marked:
+                v.append(
+                    f"[{cid}] coming_up entry {sid!r} "
+                    + ("is marked acknowledged but is not" if marked else "is acknowledged but not marked")
+                )
+            continue
+        signal = lookup.get(sid)
+        if signal is None:
+            v.append(f"[{cid}] coming_up references unknown signal id {sid!r}")
+        elif signal.get("channel") != cid:
+            v.append(f"[{cid}] coming_up references signal {sid!r} from another channel ({signal.get('channel')!r})")
+        elif signal.get("status", "active") != "active":
+            v.append(f"[{cid}] coming_up references {signal.get('status')!r} signal {sid!r}; retired signals are dropped")
+        elif signal.get("handling") != "urgent":
+            v.append(f"[{cid}] coming_up includes {sid!r} whose handling is {signal.get('handling')!r}, not 'urgent'")
+        elif ack_statuses.get(sid) == "acknowledged" and not deadline_more_than(signal.get("deadline_at"), anchor, ACK_FINAL_NAG_DAYS):
+            v.append(
+                f"[{cid}] coming_up includes {sid!r}, an acknowledged item whose deadline {signal.get('deadline_at')!r} "
+                f"is {ACK_FINAL_NAG_DAYS} days out or less; its final reminder belongs on the urgent list"
+            )
+        elif ack_statuses.get(sid) != "acknowledged" and not deadline_beyond_mandatory_band(signal.get("deadline_at"), anchor):
+            v.append(
+                f"[{cid}] coming_up includes {sid!r}, whose deadline {signal.get('deadline_at')!r} is not more "
+                f"than {MANDATORY_URGENT_DAYS} days out; at that point it belongs on the urgent list"
+            )
+        elif ack_statuses.get(sid) not in ("handled", "expired"):
+            v.append(f"[{cid}] coming_up includes {sid!r}, which does not qualify")
+    v.extend(_validate_ack_fields(cid, "coming_up", [item for item in listed if isinstance(item, dict)], ack_statuses))
+    if len(listed) > COMING_UP_CAP:
+        v.append(f"[{cid}] coming_up has {len(listed)} entries; cap is {COMING_UP_CAP}")
+    order = [expected_by_id[sid]["deadline_instant"] for sid in listed_ids if sid in expected_by_id]
+    if order != sorted(order):
+        v.append(f"[{cid}] coming_up is not nearest first")
+    wanted_entries, wanted_more = coming_up_section(expected, ack_statuses)
+    wanted_ids = [entry["id"] for entry in wanted_entries]
+    missing = [sid for sid in wanted_ids if sid not in listed_ids]
+    if missing:
+        v.append(
+            f"[{cid}] coming_up is missing {', '.join(repr(sid) for sid in missing)}; "
+            f"the list must hold the {COMING_UP_CAP} nearest qualifying items"
+        )
+    elif listed_ids != wanted_ids and order == sorted(order) and set(listed_ids) <= set(expected_by_id):
+        v.append(f"[{cid}] coming_up lists {listed_ids}, expected {wanted_ids}")
+    if more != wanted_more:
+        v.append(
+            f"[{cid}] coming_up_more is {more}, expected {wanted_more} "
+            f"({len(expected)} qualifying items, {COMING_UP_CAP} listed at most)"
+        )
     return v
 
 
