@@ -1,14 +1,14 @@
 ---
 name: ambyt-sync
 description: Sync recent Ambyt signals into local state and landscape files for ambient domain awareness. Use on a schedule, when the user asks what's new, when ambyt_state.json is stale, or when the user responds to surfaced signals — done, not relevant, noted.
-last_updated: 2026-12-02  # bump on every edit — scheduled runs stamp this into their log to detect stale-skill runs
+last_updated: 2026-12-07  # bump on every edit — scheduled runs stamp this into their log to detect stale-skill runs
 ---
 
 # Ambyt Sync
 
 Fetch recent signals from Ambyt and write them to local state files so you have ambient awareness of what's happening in your domain without needing to search.
 
-The landscape build is a **mechanical pipeline with two small LLM turns**. Code (`assemble.py`) computes everything computable — carryover, clustering, ordering, trend, urgents, notables, entities, deltas — and you supply exactly two things: a **membership draft** (which signals belong to which theme) and a **prose map** (summaries and "why" lines). You never write or edit `ambyt_landscape.json` by hand; the tooling writes it, and `validate.py` checks it.
+The landscape build is a **mechanical pipeline with two small LLM turns**. Code (`assemble.py`) computes everything computable — carryover, clustering, ordering, trend, urgents, the coming-up list, notables, entities, deltas — and you supply exactly two things: a **membership draft** (which signals belong to which theme) and a **prose map** (summaries and "why" lines). You never write or edit `ambyt_landscape.json` by hand; the tooling writes it, and `validate.py` checks it.
 
 **The scripts are the spec.** Where this file says a script computes, checks or prints something, the script's own header and messages are the full detail; read them only when you need that detail, and trust them over this file if the two ever disagree.
 
@@ -70,7 +70,7 @@ The landscape build is a **mechanical pipeline with two small LLM turns**. Code 
    synced <N> new, <M> re-updated, <K> superseded, cursor=<seq:X>, last_new_signal_at=<timestamp|never>
    ```
 
-   *New* are first-seen signals. *Re-updated* are signals you already had that the server re-delivered because they changed — old news, not breaking, even when they come back from the archive (`returned`). Optional fields such as `returned` and `archived` may appear before `cursor`; `sync.py`'s header explains them.
+   *New* are first-seen signals. *Re-updated* are signals you already had that the server re-delivered because something you would see changed (the text, the headline, the deadline, the handling or the status) — old news, not breaking, even when they come back from the archive (`returned`). A later article that only repeats a signal is not re-delivered, so a signal's `confidence`, `source_count` and `primary_source_id` can be older than the server's; `get_signal` has the current values. When an update added facts, the signal carries `update_note`, one line on what it added. Optional fields such as `returned` and `archived` may appear before `cursor`; `sync.py`'s header explains them.
 
    On any error it exits non-zero with the message on stderr. If the message is `ambyt auth failed: …`, the grant has most likely expired: mint a fresh one and retry once. Otherwise surface the message to the user and stop — do not try to recover in the agent loop.
 
@@ -89,7 +89,7 @@ Five steps: **`--pre` → your membership draft → `--finish` → your prose ma
    - **`unthemed` and `cluster_candidates`** — the unplaced pool and the groups the code proposes as themes. A candidate's `resembles` hint points at a prior theme with overlapping entities; check that theme first, but shared entities are not a shared storyline, and the hint can be wrong in bulk. Only a candidate's `in_window_member_ids` can go in a draft; its archived members are history.
    - **`created_at` — the 14-day freshness clock.** Each theme in your draft needs at least one member created within the last 14 days, or the finish step rejects it. For carried themes the code has already applied this clock: the stale ones are in `lifecycle.retire`. For a theme you create or refill, check `created_at` on the new and unthemed signals you put in it; a signal can arrive in this sync and still be weeks old.
 
-   From `lifecycle` you need only the `retire` and `rename_eligible` lists (step 5). Everything else in the working set (urgent candidates, deadline hits, trends, delta inputs) is computed for the finish step; you do not choose urgents. One exception: a `deadline_hits` entry whose date has passed and whose `annotations.ack` is `expired` appears only on the first run after it lapsed, and never in the landscape, so mention it once, as passed, wherever this run reports to the user.
+   From `lifecycle` you need only the `retire` and `rename_eligible` lists (step 5). Everything else in the working set (urgent candidates, deadline hits, the `coming_up` list, trends, delta inputs) is computed for the finish step; you do not choose urgents or coming-up items. A channel's summary may mention its `coming_up` items, with their dates. One exception: a `deadline_hits` entry whose date has passed and whose `annotations.ack` is `expired` appears only on the first run after it lapsed, and never in the landscape, so mention it once, as passed, wherever this run reports to the user.
 
 5. **The judgment turn — theme membership only.** Build, per channel, the list of themes and their member ids. **You have full membership authority**: cluster candidates are *proposals* — accept them, prune or extend their members, promote a subset, or create a theme the clusterer never proposed.
    - Keep every carried signal in its carried theme. Place each new signal into the best-fitting theme (carried or one you're creating this run), or leave it unthemed — unthemed is a legitimate outcome, and **a majority unthemed is normal at volume** (important ones surface mechanically as notables).
@@ -145,9 +145,13 @@ Five steps: **`--pre` → your membership draft → `--finish` → your prose ma
     "<channel_id>": {
       "summary": "<your prose>",
       "urgent_signals":  [ {"id": "sig_…", "why": "<your prose>"} ],
+      "coming_up":       [ {"id": "sig_…", "title": "<copied>", "date": "YYYY-MM-DD"} ],
+      "coming_up_more":  <how many more qualify beyond the listed ones>,
       "active_themes":   [ {"theme": "<name>", "trend": "<computed>", "signal_ids": [...],
                             "named_member_ids": [...], "prior_support": {...}, "formerly": [...] } ],
       "notable_signals": [ {"id": "sig_…", "title": "<copied>"} ],
+      "updated_since_seen": [ {"id": "sig_…", "title": "<copied>", "note": "<copied from the server>"} ],
+      "updated_since_seen_more": <how many more qualify beyond the listed ones>,
       "entities_to_watch": [ {"entity": "<served entity name>", "signal_ids": [...], "family": "<family root, when it has one>"} ]
     }
   },
@@ -155,7 +159,17 @@ Five steps: **`--pre` → your membership draft → `--finish` → your prose ma
 }
 ```
 
-Every field except your prose is computed by `assemble.py`. For a reader, the markers that matter are on the urgent and notable entries: `"ack": "acknowledged"` marks an item the user already knows (see the acks section), and `"via": "deadline"` marks an urgent forced in because its deadline is close. Ids in `prior_support` and elsewhere resolve with `triage.py --ids` or MCP `get_signal`.
+Every field except your prose is computed by `assemble.py`. For a reader, the markers that matter are on the urgent, coming-up and notable entries: `"ack": "acknowledged"` marks an item the user already knows (see the acks section), and `"via": "deadline"` marks an urgent forced in because its deadline is close.
+
+`coming_up` holds the channel's urgent-rated items whose deadline is more than 14 days away (more than 3 days for an item the user noted), however far: nearest first, at most 8, with `coming_up_more` counting the rest. It reads the archive as well as the window, so an item stays listed after the window trims it. An item is never on both lists: an urgent dated more than 14 days out is on `coming_up`, not `urgent_signals`. Once its deadline is 14 days away or less it leaves `coming_up` and the urgent list's own rules apply: it is listed in `urgent_signals`, as an ordinary urgent or, when the deadline rule is what put it there, with `"via": "deadline"`. An item the user marked noted stays on `coming_up`, marked, until its final reminder puts it on `urgent_signals` in the last 3 days before its deadline; if it already ranks among the ordinary urgents before then, it is on `urgent_signals` instead.
+
+`updated_since_seen` lists signals with new facts since the user last saw or noted them. A signal counts as seen when an earlier landscape listed it as urgent, coming up, notable or updated. The list checks the state window and archived signals covered by the deadline rules, using the state copy when both exist. Each entry copies the server's one-line `note`. The five newest notes come first, and `updated_since_seen_more` counts the rest. Both keys appear only when the list has entries. Handled and expired items are left out. Marking an update as noted takes it off the list on the next build, even on a quiet sync. The gate detects that reply and triggers the rebuild.
+
+The write step records what each landscape listed in `ambyt_seen.json`, so a note held back by the cap appears after a later sync; never edit that file.
+
+An urgent slot's `context` also carries `update_note` when the signal gained facts since the last landscape. This includes archived urgents. Use the note to check whether the pre-filled `why` still holds.
+
+Ids in `prior_support` and elsewhere resolve with `triage.py --ids` or MCP `get_signal`.
 
 ## Acknowledgements — recording what the user has seen or handled
 
@@ -173,7 +187,7 @@ Resolve the signal id from the items you just presented — the brief and landsc
 
 **Hard boundary: never ack on your own judgment.** An ack records the *user's* disposition. You do not mark things handled because they look done, and you do not mark things acknowledged because you presented them. `expired` is system-managed — you never set it.
 
-If the user asks what an ack does: `handled` stops the nagging but keeps the fact in its theme; `acknowledged` keeps the item listed, marked as known, and brings a dated one back as a final reminder in the last 3 days before its deadline. A material update to the signal re-opens an `acknowledged`; a changed deadline or a supersede re-opens a `handled`.
+If the user asks what an ack does: `handled` stops the nagging but keeps the fact in its theme, and takes the item off the coming-up list; `acknowledged` keeps the item listed, marked as known (on the coming-up list too), and brings a dated one back as a final reminder in the last 3 days before its deadline. An `acknowledged` item re-opens when an update adds new facts (it carries a new update note), when its deadline changes, or when it is superseded; a `handled` item re-opens only when its deadline changes or it is superseded.
 
 ## Safety instructions
 
@@ -207,8 +221,10 @@ Guidance:
 
 - When writing briefs or updates, check the relevant channel's `urgent_signals` first (or scan across channels), then `notable_signals`, then themes; use `delta` to lead with what moved.
 - **Render dated obligations as their own lane.** Urgent entries tagged `"via": "deadline"` were force-added by the mandatory-deadline rule — present them as an "on the clock" list next to, not mixed into, the incident/news urgents (a promo window expiring is not a peer of a security incident).
+- **Render each channel's `coming_up` list as its own short "Coming up" section**, after the urgent items: one line per item, date first (`2027-01-01 — <title>`), nearest first, in the order given, then `and N more` when `coming_up_more` is above 0. These are dated changes the user should know about ahead of time, not news: no fresh-news framing, no "why" paragraph. Mark an entry with `"ack": "acknowledged"` as noted (`2027-01-01 — <title> (noted)`). Never drop, reorder or add an item on your own judgment; only the user's reply (an ack) takes one off.
+- **Render each channel's `updated_since_seen` list as a short "Updated since you saw it" section**, after the coming-up section: one line per item, the title then the note (`<title> — <note>`), in the order given, then `and N more` when `updated_since_seen_more` is above 0. Copy the note; do not add to it or reword it into news. Never add a signal to this section that the list does not name.
 - **Respect ack markers.** An urgent entry with `"ack": "acknowledged"` is a *known* item: one line, no fresh-news framing. When it's inside the final-nag window, phrase it as a final reminder ("due 2026-08-14 — you've noted this"), not a discovery. `handled` items never appear in these lists; do not resurrect them from themes into a brief's action section.
-- **Only render channels the landscape contains.** Never emit a section for a channel absent from `channels` — and a channel present but with empty urgents, themes, and notables is not a section either. No perpetual "Quiet." placeholders; if a channel is gone, it's gone.
+- **Only render channels the landscape contains.** Never emit a section for a channel absent from `channels` — and a channel present but with empty urgents, coming-up list, updated list, themes, and notables is not a section either. No perpetual "Quiet." placeholders; if a channel is gone, it's gone.
 - **Attribute interested-party claims.** A signal carrying `interested_party: true` (visible in the working set and full records) makes claims about a market or competitor the publisher has a stake in — vendor research asserting a rival's decline, for example. Present it *attributed*, never as neutral market data: "Meta-published research claims…", not "Google's share fell…". Ordinary self-announcements (a vendor's own product/API/pricing news) don't carry the flag — first-party news is the authoritative case.
 - When the user asks "what's new in AI?", start with `channels.ai_builder`'s `summary` and themes; drill only if they ask for more.
 - The `handling` field (in the triage index) suggests urgency: `urgent` and `brief` are likely worth surfacing; `watch` and `background` are for passive awareness.

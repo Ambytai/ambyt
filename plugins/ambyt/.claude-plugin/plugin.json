@@ -2,7 +2,7 @@
   "name": "ambyt",
   "displayName": "Ambyt",
   "description": "Sync recent signals into local state and landscape files for ambient domain awareness.",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "author": {
     "name": "Ambyt"
   }

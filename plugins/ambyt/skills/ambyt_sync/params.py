@@ -17,6 +17,9 @@ URGENT_MAX_AGE_DAYS = 14
 RADAR_HORIZON_DAYS = 21
 # Deadline hits within this forward band become mandatory urgents in the finish pass.
 MANDATORY_URGENT_DAYS = 14
+# Lines on a channel's coming-up list (urgents dated more than MANDATORY_URGENT_DAYS
+# out); the rest are counted in an "and N more" line.
+COMING_UP_CAP = 8
 # Recently passed deadlines remain visible on the radar for this many days.
 DEADLINE_TAIL_DAYS = 7
 # An acknowledged deadline re-escalates only inside this final window (Step 3).
@@ -39,6 +42,10 @@ NOTABLE_CAP = 3
 NOTABLE_MAX_AGE_DAYS = 7
 # Notable-history entries older than this are pruned.
 NOTABLE_HISTORY_DAYS = 30
+# Lines on a channel's "Updated since you saw it" list; the rest are counted.
+UPDATED_SINCE_SEEN_CAP = 5
+# Seen-history entries (what earlier landscapes listed) older than this are pruned.
+SEEN_HISTORY_DAYS = 60
 # Strictly greater membership turnover makes a theme eligible for a rename.
 RENAME_TURNOVER = 0.5
 # Signals cluster only when they share at least this many family-or-tag keys.

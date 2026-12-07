@@ -79,14 +79,35 @@ def resolve_effective_status(record: dict, signal: dict | None, now: datetime | 
     # Retirement is a material change, not an expiry: being superseded re-opens
     # an acknowledged item exactly as it re-opens a handled one, so the fresh
     # situation gets looked at again.  `expired` is reserved for one thing only,
-    # a deadline that passed.  Otherwise a sequence bump makes "seen" stale.
+    # a deadline that passed.  Otherwise a changed deadline, or an update that
+    # carries a note of what it added, makes "seen" stale.
     if _is_retired(signal):
         return "open"
     if deadline_has_passed(signal, now):
         return "expired"
-    if isinstance(signal.get("updated_seq"), int) and isinstance(record.get("ack_seq"), int) and signal["updated_seq"] > record["ack_seq"]:
+    if _deadline_changed(record, signal):
+        return "open"
+    if note_added_since(signal, record.get("ack_seq")):
         return "open"
     return "acknowledged"
+
+
+def note_added_since(signal: dict, seen_seq: object) -> bool:
+    """Return whether the signal carries an update note written after `seen_seq`.
+
+    The server stores the latest note with the `updated_seq` it was written at
+    (`update_note_seq`); an update with no note keeps the earlier one, so a note
+    is new to a reader only when its own seq is above the seq they saw. A copy
+    synced from a server that predates notes has no `update_note_seq` key at all;
+    for it any later `updated_seq` counts, as it did before notes existed.
+    """
+    if not isinstance(seen_seq, int):
+        return False
+    if "update_note_seq" not in signal:
+        seq = signal.get("updated_seq")
+        return isinstance(seq, int) and seq > seen_seq
+    note_seq = signal.get("update_note_seq")
+    return bool(signal.get("update_note")) and isinstance(note_seq, int) and note_seq > seen_seq
 
 
 def deadline_has_passed(signal: dict, now: datetime | None = None) -> bool:
@@ -278,6 +299,13 @@ def effective_statuses(
     the memo's "expiry goes quiet by itself" holds without a prior ack.
     """
     corpus = load_resolution_corpus(state_signals, store)
+    # The resolution corpus skips archived copies of `expired` records, but an
+    # archived snapshot the caller already read (by deadline) can carry an
+    # extended deadline that re-opens one. State still wins.
+    for signal in archive_signals or []:
+        sid = signal.get("id")
+        if isinstance(sid, str) and sid not in corpus:
+            corpus[sid] = signal
     statuses = {
         sid: resolve_effective_status(record, corpus.get(sid), now)
         for sid, record in (store.get("acks") or {}).items()
